@@ -15,6 +15,7 @@ import {
   signIn,
   sendVerificationLink,
   updatePassword,
+  verifyTokenHash,
 } from './src/services/auth';
 import {
   validateEmailDomainPolicy,
@@ -83,13 +84,21 @@ export default function SignInScreen({
   const [linkSent, setLinkSent] = useState(false);
   const [linkSentEmail, setLinkSentEmail] = useState('');
   const [directLink, setDirectLink] = useState('');
-  const [resendCountdown, setResendCountdown] = useState(45);
+  const RESEND_COOLDOWN_SECONDS = 120;
+  const [resendCountdown, setResendCountdown] = useState(RESEND_COOLDOWN_SECONDS);
   const [canResend, setCanResend] = useState(false);
+
+  const formatCountdown = (seconds) => {
+    const mins = Math.floor(seconds / 60);
+    const secs = seconds % 60;
+    return `${mins < 10 ? '0' : ''}${mins}:${secs < 10 ? '0' : ''}${secs}`;
+  };
 
   // --- Feedback States ---
   const [loading, setLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
   const [toastMessage, setToastMessage] = useState('');
+  const tokenHashHandledRef = React.useRef(false);
 
   const allowedDomains = getAllowedSuperadminDomains();
   const domainLabel = allowedDomains.length > 0 ? `@${allowedDomains.join(' or @')}` : '@zudoc.co';
@@ -102,17 +111,163 @@ export default function SignInScreen({
       }
     } catch (e) {}
 
+    // Check URL parameters and localStorage for incoming register_password verification flow
+    let isRegisterFlow = false;
+    let hasUrlAuthParams = false;
+    let urlAuthError = '';
+    let pendingEmail = '';
+
+    if (typeof window !== 'undefined' && window.location) {
+      const searchParams = new URLSearchParams(window.location.search || '');
+      const hashParams = new URLSearchParams((window.location.hash || '').replace(/^#/, ''));
+
+      const errDesc =
+        hashParams.get('error_description') ||
+        searchParams.get('error_description') ||
+        hashParams.get('error') ||
+        searchParams.get('error');
+      if (errDesc) {
+        urlAuthError = errDesc.replace(/\+/g, ' ');
+        console.warn('[Superadmin Auth] Redirect URL error:', {
+          error: hashParams.get('error') || searchParams.get('error'),
+          error_code: hashParams.get('error_code') || searchParams.get('error_code'),
+          description: urlAuthError,
+        });
+      }
+
+      if (
+        searchParams.get('code') ||
+        searchParams.get('token_hash') ||
+        hashParams.get('access_token') ||
+        hashParams.get('refresh_token')
+      ) {
+        hasUrlAuthParams = true;
+      }
+
+      const urlTokenHash = searchParams.get('token_hash');
+      const urlTokenType = searchParams.get('type') || 'magiclink';
+      if (urlTokenHash && !urlAuthError && !tokenHashHandledRef.current) {
+        tokenHashHandledRef.current = true;
+        verifyTokenHash(urlTokenHash, urlTokenType)
+          .then((data) => {
+            try {
+              if (window.history && window.history.replaceState) {
+                window.history.replaceState({}, document.title, '/?flow=register_password');
+              }
+            } catch (_) {}
+            if (data?.user) {
+              setAuthMode('register');
+              setRegisterStep('create_password');
+              setLinkSent(false);
+              setEmail((data.user.email || '').toLowerCase());
+              triggerToast('Email verified! Please create your password.');
+            }
+          })
+          .catch((err) => {
+            setAuthMode('register');
+            setRegisterStep('email_verify');
+            setErrorMessage(
+              `${err?.message || 'Verification link is invalid or has expired'}. Please request a new verification link.`
+            );
+          });
+      }
+
+      if (
+        searchParams.get('flow') === 'register_password' ||
+        searchParams.get('type') === 'signup' ||
+        hashParams.get('type') === 'signup' ||
+        hashParams.get('flow') === 'register_password'
+      ) {
+        isRegisterFlow = true;
+      }
+    }
+
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        const flow = window.localStorage.getItem('verifyyy_pending_register_flow');
+        const savedPending = window.localStorage.getItem('verifyyy_pending_register_email');
+        if (flow === 'register_password') {
+          isRegisterFlow = true;
+        }
+        if (savedPending) {
+          pendingEmail = savedPending;
+        }
+      }
+    } catch (_) {}
+
+    if (urlAuthError) {
+      try {
+        if (typeof window !== 'undefined' && window.localStorage) {
+          window.localStorage.removeItem('verifyyy_pending_register_flow');
+        }
+      } catch (_) {}
+      setAuthMode('register');
+      setRegisterStep('email_verify');
+      setLinkSent(false);
+      if (pendingEmail) setEmail(pendingEmail);
+      setErrorMessage(
+        `${urlAuthError}. Please enter your ${domainLabel} email to request a fresh verification link.`
+      );
+    } else if (isRegisterFlow && pendingEmail) {
+      setEmail(pendingEmail);
+    }
+
+    // Inspect existing session to see if user has uncompleted password creation
+    supabase.auth.getSession().then(({ data: { session } }) => {
+      if (session?.user) {
+        const userEmail = (session.user.email || '').toLowerCase();
+        const policy = validateEmailDomainPolicy(userEmail);
+        if (policy.allowed) {
+          const isPendingPassword =
+            session.user.user_metadata?.password_set !== true ||
+            isRegisterFlow;
+
+          if (isPendingPassword) {
+            setAuthMode('register');
+            setRegisterStep('create_password');
+            setLinkSent(false);
+            setEmail(userEmail);
+          }
+        }
+      } else if (!urlAuthError && isRegisterFlow && !hasUrlAuthParams) {
+        // Came back to ?flow=register_password without an active session or auth tokens
+        try {
+          if (typeof window !== 'undefined' && window.localStorage) {
+            window.localStorage.removeItem('verifyyy_pending_register_flow');
+          }
+        } catch (_) {}
+        setAuthMode('register');
+        setRegisterStep('email_verify');
+        setLinkSent(false);
+        setErrorMessage(
+          'Your verification link session is missing or expired. Please request a new verification link.'
+        );
+      }
+    });
+
     // Listen for incoming authentication session from verification link click
     const { data: authListener } = supabase.auth.onAuthStateChange((event, session) => {
       if (session?.user) {
         const userEmail = (session.user.email || '').toLowerCase();
         const policy = validateEmailDomainPolicy(userEmail);
         if (policy.allowed) {
-          // If in the registration flow, advance to Step 2 (Create Password)
-          if (authMode === 'register' && registerStep === 'email_verify') {
+          // Check if user has not yet completed setting their password
+          let isPendingPassword = session.user.user_metadata?.password_set !== true;
+          try {
+            if (typeof window !== 'undefined' && window.localStorage) {
+              if (window.localStorage.getItem('verifyyy_pending_register_flow') === 'register_password') {
+                isPendingPassword = true;
+              }
+            }
+          } catch (_) {}
+
+          // If in the registration flow or password not set, advance directly to Step 2 (Create Password)
+          if (isPendingPassword || (authMode === 'register' && registerStep === 'email_verify')) {
             triggerToast('Email verified! Please create your password.');
+            setAuthMode('register');
             setRegisterStep('create_password');
             setLinkSent(false);
+            setEmail(userEmail);
           } else {
             triggerToast('Authentication confirmed! Entering portal...');
             if (onLoginSuccess) onLoginSuccess(session.user);
@@ -295,20 +450,31 @@ export default function SignInScreen({
         return;
       }
 
-      // Dispatch verification link
-      await sendVerificationLink(cleanEmail).catch((err) => {
-        console.warn('SMTP dispatch note (using direct link fallback):', err);
-      });
+      // Dispatch verification link via Supabase SMTP; only use direct link fallback if SMTP fails
+      // (Calling generate-magic-link after sendVerificationLink would overwrite and invalidate the emailed token!)
+      let smtpSent = true;
+      let actionLink = '';
+      try {
+        await sendVerificationLink(cleanEmail);
+      } catch (err) {
+        smtpSent = false;
+        console.warn('SMTP dispatch failed, using direct link fallback:', err);
+        actionLink = await fetchDirectLink(cleanEmail, 'signup');
+        if (!actionLink) {
+          throw err;
+        }
+      }
 
-      // Obtain direct link helper
-      const actionLink = await fetchDirectLink(cleanEmail, 'signup');
-      if (actionLink) setDirectLink(actionLink);
-
+      setDirectLink(actionLink || '');
       setLinkSent(true);
       setLinkSentEmail(cleanEmail);
-      setResendCountdown(45);
+      setResendCountdown(RESEND_COOLDOWN_SECONDS);
       setCanResend(false);
-      triggerToast('Verification link sent! Please verify your email.');
+      triggerToast(
+        smtpSent
+          ? 'Verification link sent! Please check your Zoho inbox.'
+          : 'Direct verification link generated.'
+      );
     } catch (err) {
       console.warn('Register link error:', err);
       setErrorMessage(err.message || 'Failed to send verification email.');
@@ -336,6 +502,22 @@ export default function SignInScreen({
     setLoading(true);
 
     try {
+      const { data: sessionData } = await supabase.auth.getSession();
+      if (!sessionData?.session) {
+        try {
+          if (typeof window !== 'undefined' && window.localStorage) {
+            window.localStorage.removeItem('verifyyy_pending_register_flow');
+          }
+        } catch (_) {}
+        setRegisterStep('email_verify');
+        setLinkSent(false);
+        setErrorMessage(
+          'Your verification session expired or is missing. Please re-enter your email to get a fresh verification link.'
+        );
+        setLoading(false);
+        return;
+      }
+
       // Set the password in Supabase for the authenticated session
       const data = await updatePassword(newPassword);
       triggerToast('Password created successfully! Welcome to Superadmin.');
@@ -393,18 +575,22 @@ export default function SignInScreen({
         return;
       }
 
-      // Send verification link (using recovery type)
-      await sendVerificationLink(cleanEmail).catch((err) => {
-        console.warn('SMTP dispatch note (using direct link fallback):', err);
-      });
+      // Send verification link via SMTP; only use direct link fallback if SMTP fails
+      let actionLink = '';
+      try {
+        await sendVerificationLink(cleanEmail);
+      } catch (err) {
+        console.warn('SMTP dispatch failed, using direct link fallback:', err);
+        actionLink = await fetchDirectLink(cleanEmail, 'recovery');
+        if (!actionLink) {
+          throw err;
+        }
+      }
 
-      // Obtain direct link
-      const actionLink = await fetchDirectLink(cleanEmail, 'recovery');
-      if (actionLink) setDirectLink(actionLink);
-
+      setDirectLink(actionLink || '');
       setLinkSent(true);
       setLinkSentEmail(cleanEmail);
-      setResendCountdown(45);
+      setResendCountdown(RESEND_COOLDOWN_SECONDS);
       setCanResend(false);
       triggerToast('Verification link sent to your email!');
     } catch (err) {
@@ -657,7 +843,7 @@ export default function SignInScreen({
                           <Text style={[styles.resendBtnText, !canResend && { color: COLORS.textMuted }]}>
                             {canResend
                               ? 'Resend Verification Email ✉️'
-                              : `Resend email in 00:${resendCountdown < 10 ? `0${resendCountdown}` : resendCountdown}`}
+                              : `Resend email in ${formatCountdown(resendCountdown)}`}
                           </Text>
                         </TouchableOpacity>
 
@@ -873,7 +1059,7 @@ export default function SignInScreen({
                       <Text style={[styles.resendBtnText, !canResend && { color: COLORS.textMuted }]}>
                         {canResend
                           ? 'Resend Verification Email ✉️'
-                          : `Resend email in 00:${resendCountdown < 10 ? `0${resendCountdown}` : resendCountdown}`}
+                          : `Resend email in ${formatCountdown(resendCountdown)}`}
                       </Text>
                     </TouchableOpacity>
 

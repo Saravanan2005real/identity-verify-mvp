@@ -2,7 +2,83 @@ const API_BASE = "";
 const SUPABASE_REST_URL = 'https://mhxhttawwpqywedzpybf.supabase.co/rest/v1';
 const SUPABASE_ANON_KEY = 'sb_publishable_fa7-pjSYD5TS9Z-YxOUMGQ_JrX2jY-E';
 
+const DEFAULT_PIPELINE_BLOCKS = {
+    'FLOW-AADHAAR': {
+        title: 'Aadhaar & Face Verification',
+        name: 'Aadhaar & Face Verification',
+        description: 'Please enter your personal details and verify your Aadhaar card and live selfie.',
+        flowParams: 'FORM,AADHAAR_FACE',
+        flowBlocks: [
+            { id: 'q-name', kind: 'question', type: 'short_answer', title: 'Full Legal Name', required: true },
+            { id: 'q-email', kind: 'question', type: 'short_answer', title: 'Work Email Address', required: true },
+            { id: 'q-dob', kind: 'question', type: 'date', title: 'Date of Birth', required: true },
+            { id: 'm-aadhaar', kind: 'module', moduleType: 'aadhaar_face', title: 'Aadhaar & Face Verification' }
+        ]
+    },
+    'FLOW-PAN': {
+        title: 'PAN & Face Verification',
+        name: 'PAN & Face Verification',
+        description: 'Please enter your personal details and verify your PAN card and live selfie.',
+        flowParams: 'FORM,PAN_FACE',
+        flowBlocks: [
+            { id: 'q-name', kind: 'question', type: 'short_answer', title: 'Full Legal Name', required: true },
+            { id: 'q-email', kind: 'question', type: 'short_answer', title: 'Work Email Address', required: true },
+            { id: 'q-dob', kind: 'question', type: 'date', title: 'Date of Birth', required: true },
+            { id: 'm-pan', kind: 'module', moduleType: 'pan_face', title: 'PAN & Face Verification' }
+        ]
+    }
+};
+
 async function fetchPipelineFromSupabase(pid) {
+    if (!pid) return null;
+
+    // 1. Try local backend proxy first (same-origin, bypasses external CSP / network restrictions)
+    try {
+        const localResp = await fetch(`/api/v1/pipeline/${encodeURIComponent(pid)}`);
+        if (localResp.ok) {
+            const data = await localResp.json();
+            if (data && data.status === 'success' && data.pipeline) {
+                if (data.pipeline.id) window.__currentFormId = data.pipeline.id;
+                return data.pipeline;
+            }
+        }
+    } catch (e) {
+        console.warn('Backend pipeline endpoint not available, falling back to Supabase:', e);
+    }
+
+    // 2. Direct Supabase query against normalized `public.forms` table
+    try {
+        const formsResp = await fetch(`${SUPABASE_REST_URL}/forms?pid=eq.${encodeURIComponent(pid)}&select=*&limit=1`, {
+            headers: {
+                'apikey': SUPABASE_ANON_KEY,
+                'Authorization': `Bearer ${SUPABASE_ANON_KEY}`
+            }
+        });
+        const fRows = await formsResp.json();
+        if (Array.isArray(fRows) && fRows.length > 0) {
+            const r = fRows[0];
+            window.__currentFormId = r.id;
+            return {
+                id: r.id,
+                pid: r.pid || pid,
+                name: r.title || 'Untitled form',
+                title: r.title || 'Untitled form',
+                description: r.description || '',
+                flowParams: r.flow_params || 'FORM,AADHAAR_FACE',
+                fields: r.fields || [],
+                flowBlocks: r.flow_blocks || [],
+                pages: r.pages || [],
+                modules: r.modules || [],
+                link: r.share_link || '',
+                status: r.status || 'draft',
+                themeColor: r.theme_color || '#008080'
+            };
+        }
+    } catch (e) {
+        console.warn('Could not load form from Supabase forms table:', e);
+    }
+
+    // 3. Legacy fallback to `verifications` table
     try {
         const resp = await fetch(`${SUPABASE_REST_URL}/verifications?session_id=eq.pipeline_${encodeURIComponent(pid)}&select=*`, {
             headers: {
@@ -17,6 +93,12 @@ async function fetchPipelineFromSupabase(pid) {
     } catch (e) {
         console.warn('Could not load pipeline from Supabase:', e);
     }
+
+    // 3. Fallback to prebuilt definitions if available
+    if (DEFAULT_PIPELINE_BLOCKS[pid]) {
+        return DEFAULT_PIPELINE_BLOCKS[pid];
+    }
+
     return null;
 }
 
@@ -59,6 +141,7 @@ let videoStream = null;
 // Global registries for applicant data collection (fast, model-free execution)
 window.__uploadedDocuments = window.__uploadedDocuments || {};
 window.__capturedSelfies = window.__capturedSelfies || {};
+window.__uploadedQuestionFiles = window.__uploadedQuestionFiles || {};
 window.__applicantAnswers = window.__applicantAnswers || {};
 window.__moduleVerificationStatus = window.__moduleVerificationStatus || {};
 window.__uploadedDocDataUrl = null;
@@ -73,13 +156,14 @@ async function initPipeline() {
     }
 
     let savedData = null;
-    try {
-        const raw = localStorage.getItem('verifyyy_form_data_' + pipelineId);
-        if (raw) savedData = JSON.parse(raw);
-    } catch(e) {}
-
-    if (!savedData && pipelineId) {
+    if (pipelineId) {
         savedData = await fetchPipelineFromSupabase(pipelineId);
+    }
+    if (!savedData) {
+        try {
+            const raw = localStorage.getItem('verifyyy_form_data_' + pipelineId);
+            if (raw) savedData = JSON.parse(raw);
+        } catch(e) {}
     }
 
     // Check if customizable flow blocks or pages are configured
@@ -133,10 +217,15 @@ function initCustomizableFlow(savedData) {
         ? savedData.pages
         : partitionBlocksIntoPages(savedData.flowBlocks || []);
 
+    const rawBlocks = savedData.flowBlocks || pages.flatMap(p => p.blocks || []);
+    const derivedMods = rawBlocks.filter(b => b.kind === 'module').map(m => m.moduleId || m.moduleType).filter(Boolean);
+    window.__customFlowBlocks = rawBlocks;
+    window.__customModules = (Array.isArray(savedData.modules) && savedData.modules.length > 0) ? savedData.modules : derivedMods;
     window.__customPages = pages;
     window.__customFlowTitle = flowTitle;
     window.__customFlowDesc = flowDesc;
     window.__currentPageIndex = 0;
+    window.__uploadedQuestionFiles = window.__uploadedQuestionFiles || {};
     window.__applicantAnswers = window.__applicantAnswers || {};
     window.__moduleVerificationStatus = window.__moduleVerificationStatus || {};
 
@@ -198,8 +287,21 @@ function renderFieldInputHtmlWithVal(f, val) {
     if (f.type === 'date') {
         return `<input type="date" name="${f.id}" value="${val || ''}" style="width:100%; box-sizing:border-box; border:1px solid #dadce0; border-radius:8px; padding:10px 12px; font-family:inherit; font-size:16px;" ${isRequired} />`;
     }
-    if (f.type === 'file_upload') {
-        return `<input type="file" name="${f.id}" style="width:100%; padding:8px 0; font-size:15px;" ${isRequired} />`;
+    if (f.type === 'file_upload' || f.type === 'file') {
+        const existingFile = (window.__uploadedQuestionFiles && window.__uploadedQuestionFiles[f.id]) || null;
+        const safeLabel = String(f.title || `Question ${f.id}`).replace(/"/g, '&quot;');
+        const previewHtml = existingFile ? (
+            existingFile.mimeType && existingFile.mimeType.startsWith('image/') && existingFile.dataUrl
+                ? `<div style="display:flex; align-items:center; gap:10px; margin-top:8px; background:#f0fdf4; border:1px solid #bbf7d0; padding:10px; border-radius:8px;">
+                       <img src="${existingFile.dataUrl}" style="width:52px; height:52px; object-fit:cover; border-radius:6px; border:1px solid #86efac;">
+                       <div style="font-size:0.85rem; color:#166534; font-weight:600;">✓ ${existingFile.fileName}</div>
+                   </div>`
+                : `<div style="margin-top:8px; background:#f0fdf4; border:1px solid #bbf7d0; padding:8px 12px; border-radius:8px; font-size:0.85rem; color:#166534; font-weight:600;">✓ ${existingFile.fileName}</div>`
+        ) : '';
+        return `
+            <input type="file" id="q-file-${f.id}" name="${f.id}" data-question-file="true" data-question-label="${safeLabel}" style="width:100%; padding:8px 0; font-size:15px;" ${isRequired && !existingFile ? 'required' : ''} />
+            <div id="q-file-preview-${f.id}">${previewHtml}</div>
+        `;
     }
     // Default short_answer
     return `<input type="text" name="${f.id}" value="${val || ''}" style="width:100%; box-sizing:border-box; border:none; border-bottom:1.5px solid #dadce0; padding:8px 0; font-size:16px; outline:none;" placeholder="Your answer" ${isRequired} />`;
@@ -357,10 +459,53 @@ function renderCustomizablePage(pIdx) {
 
     contentEl.innerHTML = html;
 
-    // Attach dynamic module events
+    // Attach dynamic module & question file-upload events
     page.blocks.forEach(block => {
         if (block.kind === 'module') {
             attachCustomModuleListeners(block);
+        } else if (block.kind === 'question' && (block.type === 'file_upload' || block.type === 'file')) {
+            const fileInp = document.getElementById(`q-file-${block.id}`);
+            const previewEl = document.getElementById(`q-file-preview-${block.id}`);
+            const key = block.title || `q_${block.id}`;
+            if (fileInp) {
+                fileInp.addEventListener('change', () => {
+                    if (!fileInp.files || fileInp.files.length === 0) return;
+                    const file = fileInp.files[0];
+                    window.__applicantAnswers[key] = file.name;
+                    window.__uploadedQuestionFiles[block.id] = {
+                        blockId: block.id,
+                        label: key,
+                        fileName: file.name,
+                        mimeType: file.type || 'application/octet-stream',
+                        size: file.size || 0,
+                        dataUrl: null
+                    };
+                    const reader = new FileReader();
+                    reader.onload = (ev) => {
+                        const dataUrl = ev.target.result;
+                        window.__uploadedQuestionFiles[block.id] = {
+                            blockId: block.id,
+                            label: key,
+                            fileName: file.name,
+                            mimeType: file.type || 'application/octet-stream',
+                            size: file.size || 0,
+                            dataUrl
+                        };
+                        if (previewEl) {
+                            previewEl.innerHTML = (file.type && file.type.startsWith('image/'))
+                                ? `<div style="display:flex; align-items:center; gap:10px; margin-top:8px; background:#f0fdf4; border:1px solid #bbf7d0; padding:10px; border-radius:8px;">
+                                       <img src="${dataUrl}" style="width:52px; height:52px; object-fit:cover; border-radius:6px; border:1px solid #86efac;">
+                                       <div>
+                                           <div style="color:#166534; font-weight:700; font-size:0.9rem;">✓ Proof Attached</div>
+                                           <div style="color:#64748b; font-size:0.8rem;">${file.name}</div>
+                                       </div>
+                                   </div>`
+                                : `<div style="margin-top:8px; background:#f0fdf4; border:1px solid #bbf7d0; padding:10px 12px; border-radius:8px; font-size:0.85rem; color:#166534; font-weight:600;">✓ File Attached: ${file.name}</div>`;
+                        }
+                    };
+                    reader.readAsDataURL(file);
+                });
+            }
         }
     });
 
@@ -572,6 +717,14 @@ function saveCurrentPageAnswers(page) {
                 const checked = formEl.querySelectorAll(`input[name="${block.id}"]:checked`);
                 const vals = Array.from(checked).map(c => c.value);
                 window.__applicantAnswers[key] = block.type === 'multiple_choice' ? (vals[0] || '') : vals;
+            } else if (block.type === 'file_upload' || block.type === 'file') {
+                const el = formEl.querySelector(`[name="${block.id}"]`);
+                const uploaded = window.__uploadedQuestionFiles && window.__uploadedQuestionFiles[block.id];
+                if (uploaded && uploaded.fileName) {
+                    window.__applicantAnswers[key] = uploaded.fileName;
+                } else if (el && el.files && el.files.length > 0) {
+                    window.__applicantAnswers[key] = el.files[0].name;
+                }
             } else {
                 const el = formEl.querySelector(`[name="${block.id}"]`);
                 if (el) window.__applicantAnswers[key] = el.value;
@@ -687,10 +840,12 @@ async function renderFormFieldsStep() {
     }
 
     const title = (savedData && (savedData.title || savedData.name)) || 'Application Form';
+    window.__customFlowTitle = title;
     const desc = (savedData && (savedData.description)) || 'Please provide your required information before proceeding to identity verification.';
     const fields = (savedData && savedData.fields && savedData.fields.length) ? savedData.fields : [
         { id: 'f1', title: 'Full Legal Name', type: 'short_answer', required: true },
-        { id: 'f2', title: 'Work Email Address', type: 'short_answer', required: true }
+        { id: 'f2', title: 'Work Email Address', type: 'short_answer', required: true },
+        { id: 'f3', title: 'Date of Birth', type: 'date', required: true }
     ];
 
     contentEl.innerHTML = `
@@ -1000,31 +1155,152 @@ function renderFinalCompletion() {
     updateStepperUI();
     stopWebcamStream();
 
-    const docsList = Object.values(window.__uploadedDocuments || {});
-    const primaryDoc = docsList[0] || (window.__uploadedDocDataUrl ? { dataUrl: window.__uploadedDocDataUrl, type: 'ID' } : null);
-    const selfiesList = Object.values(window.__capturedSelfies || {});
-    const primarySelfie = selfiesList[0] || window.__uploadedSelfieDataUrl || '';
+    const docsList = Object.entries(window.__uploadedDocuments || {});
+    const selfiesList = Object.entries(window.__capturedSelfies || {});
+    const questionFilesList = Object.entries(window.__uploadedQuestionFiles || {});
 
-    const docImage = primaryDoc ? primaryDoc.dataUrl : '';
-    const docType = primaryDoc ? (primaryDoc.type || 'ID') : 'ID';
+    const uploadedProofs = [];
+    docsList.forEach(([blockId, doc]) => {
+        if (doc && doc.dataUrl) {
+            uploadedProofs.push({
+                id: `doc-${blockId}`,
+                kind: 'module_document',
+                label: `${doc.type || 'ID'} Document`,
+                moduleId: doc.type || 'ID',
+                fileName: doc.fileName || `${doc.type || 'ID'}_document.jpg`,
+                mimeType: 'image/jpeg',
+                dataUrl: doc.dataUrl
+            });
+        }
+    });
+    if (docsList.length === 0 && window.__uploadedDocDataUrl) {
+        uploadedProofs.push({
+            id: 'doc-legacy',
+            kind: 'module_document',
+            label: 'ID Document',
+            moduleId: 'ID',
+            fileName: 'id_document.jpg',
+            mimeType: 'image/jpeg',
+            dataUrl: window.__uploadedDocDataUrl
+        });
+    }
+    selfiesList.forEach(([blockId, selfieUrl]) => {
+        if (selfieUrl) {
+            uploadedProofs.push({
+                id: `selfie-${blockId}`,
+                kind: 'module_selfie',
+                label: 'Live Webcam Selfie',
+                moduleId: 'LIVE_FACE',
+                fileName: 'live_selfie.jpg',
+                mimeType: 'image/jpeg',
+                dataUrl: selfieUrl
+            });
+        }
+    });
+    if (selfiesList.length === 0 && window.__uploadedSelfieDataUrl) {
+        uploadedProofs.push({
+            id: 'selfie-legacy',
+            kind: 'module_selfie',
+            label: 'Live Webcam Selfie',
+            moduleId: 'LIVE_FACE',
+            fileName: 'live_selfie.jpg',
+            mimeType: 'image/jpeg',
+            dataUrl: window.__uploadedSelfieDataUrl
+        });
+    }
+    questionFilesList.forEach(([blockId, f]) => {
+        if (f && (f.dataUrl || f.fileName)) {
+            uploadedProofs.push({
+                id: `qfile-${blockId}`,
+                kind: 'question_file',
+                label: f.label || 'Uploaded Proof',
+                fileName: f.fileName || 'uploaded_file',
+                mimeType: f.mimeType || 'application/octet-stream',
+                size: f.size || 0,
+                dataUrl: f.dataUrl || null
+            });
+        }
+    });
 
-    const applicantName = (window.__applicantAnswers && (
-        window.__applicantAnswers['Full Legal Name'] || 
-        window.__applicantAnswers['Name'] || 
-        window.__applicantAnswers['Work Email Address']
+    const primaryDoc = docsList[0]?.[1] || (window.__uploadedDocDataUrl ? { dataUrl: window.__uploadedDocDataUrl, type: 'ID' } : null);
+    const firstImageProof = uploadedProofs.find(p => p.kind === 'question_file' && p.mimeType?.startsWith('image/') && p.dataUrl);
+    const primarySelfie = selfiesList[0]?.[1] || window.__uploadedSelfieDataUrl || null;
+
+    const docImage = primaryDoc ? primaryDoc.dataUrl : (firstImageProof ? firstImageProof.dataUrl : null);
+    const docType = primaryDoc ? (primaryDoc.type || 'ID') : (uploadedProofs.length > 0 ? 'CUSTOM_PROOF' : null);
+    const configuredModules = Array.isArray(window.__customModules)
+        ? window.__customModules
+        : moduleKeys.filter(m => m !== 'FORM');
+
+    const cleanAnswers = {};
+    Object.entries(window.__applicantAnswers || {}).forEach(([k, v]) => {
+        if (!String(k).startsWith('__')) cleanAnswers[k] = v;
+    });
+    const finalAnswers = {
+        ...cleanAnswers,
+        ...(uploadedProofs.length > 0 ? { __uploaded_proofs: uploadedProofs } : {}),
+        __pipeline_modules: configuredModules
+    };
+
+    const _pickAnswerField = (matchers) => {
+        for (const [k, v] of Object.entries(cleanAnswers)) {
+            if (typeof v !== 'string' || !v.trim()) continue;
+            const kl = k.toLowerCase();
+            if (matchers.some(fn => fn(kl))) return v.trim();
+        }
+        return null;
+    };
+
+    const applicantEmail = (cleanAnswers && (
+        cleanAnswers['Work Email Address'] ||
+        cleanAnswers['Email'] ||
+        cleanAnswers['Email Address'] ||
+        _pickAnswerField([kl => kl.includes('email')])
+    )) || null;
+
+    const applicantName = (cleanAnswers && (
+        cleanAnswers['Full Legal Name'] ||
+        cleanAnswers['Full Name'] ||
+        cleanAnswers['Name'] ||
+        _pickAnswerField([kl => kl === 'name' || kl.includes('full name') || kl.includes('legal name') || kl.includes('candidate name') || kl.includes('applicant name') || (kl.includes('name') && !kl.includes('company') && !kl.includes('file'))]) ||
+        applicantEmail
     )) || `Applicant ${pipelineId}`;
 
+    const applicantDob = (cleanAnswers && (
+        cleanAnswers['Date of Birth'] ||
+        cleanAnswers['DOB'] ||
+        cleanAnswers['dob'] ||
+        cleanAnswers['Dat of Birth'] ||
+        cleanAnswers['Birth Date'] ||
+        _pickAnswerField([kl => kl === 'dob' || kl.includes('birth')])
+    )) || null;
+
+    const sessionId = `emp_${pipelineId}_${Date.now()}`;
     const submissionPayload = {
-        session_id: `emp_${pipelineId}_${Date.now()}`,
+        form_id: window.__currentFormId || null,
+        pid: pipelineId,
+        session_id: sessionId,
         document_type: docType,
         extracted_name: applicantName,
-        overall_status: 'MANUAL_REVIEW',
-        face_match_verified: false,
+        applicant_name: applicantName,
+        applicant_email: applicantEmail,
+        dob: applicantDob,
+        answers: finalAnswers,
+        overall_status: 'PENDING',
+        ocr_confidence: null,
+        face_match_verified: null,
+        liveness_verified: null,
         extracted_face_url: docImage,
         live_holder_face_url: primarySelfie,
         metadata: {
+            pid: pipelineId,
             pipelineId,
-            answers: window.__applicantAnswers || {},
+            form_title: window.__customFlowTitle || 'Verification Form',
+            applicant_email: applicantEmail,
+            dob: applicantDob,
+            answers: finalAnswers,
+            pipeline_modules: configuredModules,
+            uploaded_proofs: uploadedProofs,
             document_image: docImage,
             selfie_image: primarySelfie,
             document_type: docType,
@@ -1042,21 +1318,106 @@ function renderFinalCompletion() {
         console.warn('Could not cache submission locally:', e);
     }
 
-    // Persist to Supabase database
-    try {
-        fetch(`${SUPABASE_REST_URL}/verifications`, {
-            method: 'POST',
-            headers: {
-                'apikey': SUPABASE_ANON_KEY,
-                'Authorization': `Bearer ${SUPABASE_ANON_KEY}`,
-                'Content-Type': 'application/json',
-                'Prefer': 'return=minimal'
-            },
-            body: JSON.stringify(submissionPayload)
-        }).catch(err => console.warn('Supabase verification save warning:', err));
-    } catch (sbErr) {
-        console.warn('Could not sync verification run to Supabase:', sbErr);
-    }
+    // Persist via local backend proxy (routes cleanly to `public.form_submissions`); fallback to direct Supabase REST
+    (async () => {
+        let synced = false;
+        try {
+            const resp = await fetch('/api/v1/verifications/submit', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(submissionPayload)
+            });
+            if (resp.ok) synced = true;
+        } catch (e) {
+            console.warn('Backend verification submit warning:', e);
+        }
+
+        if (!synced) {
+            try {
+                let targetFormId = window.__currentFormId || null;
+                if (!targetFormId && pipelineId) {
+                    const fRes = await fetch(`${SUPABASE_REST_URL}/forms?pid=eq.${encodeURIComponent(pipelineId)}&select=id&limit=1`, {
+                        headers: {
+                            'apikey': SUPABASE_ANON_KEY,
+                            'Authorization': `Bearer ${SUPABASE_ANON_KEY}`
+                        }
+                    });
+                    const fRows = await fRes.json();
+                    if (Array.isArray(fRows) && fRows.length > 0) {
+                        targetFormId = fRows[0].id;
+                    }
+                }
+
+                if (targetFormId) {
+                    const fsRes = await fetch(`${SUPABASE_REST_URL}/form_submissions`, {
+                        method: 'POST',
+                        headers: {
+                            'apikey': SUPABASE_ANON_KEY,
+                            'Authorization': `Bearer ${SUPABASE_ANON_KEY}`,
+                            'Content-Type': 'application/json',
+                            'Prefer': 'return=minimal'
+                        },
+                        body: JSON.stringify({
+                            form_id: targetFormId,
+                            pid: pipelineId,
+                            session_id: sessionId,
+                            applicant_name: applicantName,
+                            applicant_email: applicantEmail,
+                            dob: applicantDob,
+                            answers: finalAnswers,
+                            document_type: docType,
+                            overall_status: 'PENDING',
+                            ocr_confidence: null,
+                            face_match_verified: null,
+                            liveness_verified: null,
+                            extracted_face_url: docImage,
+                            live_holder_face_url: primarySelfie
+                        })
+                    });
+                    if (fsRes.ok) synced = true;
+                }
+
+                if (!synced) {
+                    await fetch(`${SUPABASE_REST_URL}/verifications`, {
+                        method: 'POST',
+                        headers: {
+                            'apikey': SUPABASE_ANON_KEY,
+                            'Authorization': `Bearer ${SUPABASE_ANON_KEY}`,
+                            'Content-Type': 'application/json',
+                            'Prefer': 'return=minimal'
+                        },
+                        body: JSON.stringify({
+                            session_id: sessionId,
+                            document_type: docType,
+                            extracted_name: applicantName,
+                            dob: applicantDob,
+                            overall_status: 'MANUAL_REVIEW',
+                            face_match_verified: false,
+                            extracted_face_url: docImage,
+                            live_holder_face_url: primarySelfie,
+                            metadata: submissionPayload.metadata
+                        })
+                    });
+                }
+            } catch (sbErr) {
+                console.warn('Could not sync verification run to Supabase:', sbErr);
+            }
+        }
+    })();
+
+    const visibleAnswerEntries = Object.entries(cleanAnswers);
+    const completionRows = [
+        `<div style="display:flex; justify-content:space-between; padding:8px 0; ${uploadedProofs.length > 0 ? 'border-bottom:1px solid #e2e8f0;' : ''}">
+            <span style="color:#64748b; font-size:0.9rem;">Form Responses</span>
+            <span style="color:#10b981; font-weight:700; font-size:0.9rem;">✓ Recorded</span>
+        </div>`,
+        ...uploadedProofs.map((p, idx) => `
+            <div style="display:flex; justify-content:space-between; padding:8px 0; ${idx < uploadedProofs.length - 1 ? 'border-bottom:1px solid #e2e8f0;' : ''}">
+                <span style="color:#64748b; font-size:0.9rem;">${p.label}</span>
+                <span style="color:#10b981; font-weight:700; font-size:0.9rem;">✓ ${p.kind === 'module_selfie' ? 'Captured' : `Attached (${p.fileName})`}</span>
+            </div>
+        `)
+    ].join('');
 
     let html = `
         <div style="text-align:center; padding:36px 16px; max-width:540px; margin:0 auto;">
@@ -1065,29 +1426,18 @@ function renderFinalCompletion() {
                 Submission Received!
             </h2>
             <p style="color:#475569; font-size:1.05rem; margin-bottom:24px; line-height:1.5;">
-                Thank you for participating! Your form responses, document attachments, and verification activity have been securely submitted.
+                Thank you for participating! Your form responses${uploadedProofs.length > 0 ? ', uploaded proofs,' : ''} and verification details have been securely submitted.
             </p>
 
             <div class="step-card" style="text-align:left; background:#f8fafc; border:1px solid #e2e8f0; border-radius:12px; padding:20px; margin-bottom:20px;">
                 <h4 style="margin:0 0 12px; color:#1e293b; font-size:1rem;">Submission Details</h4>
-                <div style="display:flex; justify-content:space-between; padding:8px 0; border-bottom:1px solid #e2e8f0;">
-                    <span style="color:#64748b; font-size:0.9rem;">Form Responses</span>
-                    <span style="color:#10b981; font-weight:700; font-size:0.9rem;">✓ Recorded</span>
-                </div>
-                <div style="display:flex; justify-content:space-between; padding:8px 0; border-bottom:1px solid #e2e8f0;">
-                    <span style="color:#64748b; font-size:0.9rem;">Document Photo</span>
-                    <span style="color:#10b981; font-weight:700; font-size:0.9rem;">✓ Attached</span>
-                </div>
-                <div style="display:flex; justify-content:space-between; padding:8px 0;">
-                    <span style="color:#64748b; font-size:0.9rem;">Live Selfie Photo</span>
-                    <span style="color:#10b981; font-weight:700; font-size:0.9rem;">✓ Captured</span>
-                </div>
+                ${completionRows}
             </div>
 
-            ${window.__applicantAnswers && Object.keys(window.__applicantAnswers).length > 0 ? `
+            ${visibleAnswerEntries.length > 0 ? `
                 <div class="step-card" style="text-align:left; margin-top:16px;">
                     <h4 style="margin-top:0; color:#008080; font-size:1rem;">Submitted Application Details</h4>
-                    ${Object.entries(window.__applicantAnswers).map(([k, v]) => `
+                    ${visibleAnswerEntries.map(([k, v]) => `
                         <div style="display:flex; justify-content:space-between; border-bottom:1px solid #f1f5f9; padding:8px 0; font-size:0.95rem;">
                             <span style="font-weight:600; color:#475569;">${k}</span>
                             <span style="color:#0f172a; max-width:60%; text-align:right;">${Array.isArray(v) ? v.join(', ') : (v || '—')}</span>

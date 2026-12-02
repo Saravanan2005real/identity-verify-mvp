@@ -87,7 +87,10 @@ export default function App() {
     document_breakdown: {},
     status_breakdown: {},
     recent_verifications: [],
+    pipelines_summary: [],
   });
+  const [expandedFolderPid, setExpandedFolderPid] = useState(null);
+  const [selectedFolderFilter, setSelectedFolderFilter] = useState(null);
   const [companies, setCompanies] = useState([]);
   const [authorizedAdmins, setAuthorizedAdmins] = useState([]);
   const [accessKeysList, setAccessKeysList] = useState([]);
@@ -198,6 +201,36 @@ export default function App() {
     }
   }, [isAuthenticated, isAuthorized, refreshAllProductionData]);
 
+  // Helper to determine if an incoming user must first complete password setup (Step 2)
+  const shouldRequirePasswordSetup = (user) => {
+    if (!user) return false;
+    let isRegisterFlow = false;
+    if (typeof window !== 'undefined' && window.location) {
+      const searchParams = new URLSearchParams(window.location.search || '');
+      const hashParams = new URLSearchParams((window.location.hash || '').replace(/^#/, ''));
+      if (
+        searchParams.get('flow') === 'register_password' ||
+        searchParams.get('type') === 'signup' ||
+        hashParams.get('type') === 'signup' ||
+        hashParams.get('flow') === 'register_password'
+      ) {
+        isRegisterFlow = true;
+      }
+    }
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        if (window.localStorage.getItem('verifyyy_pending_register_flow') === 'register_password') {
+          isRegisterFlow = true;
+        }
+      }
+    } catch (_) {}
+
+    if (user.user_metadata?.password_set !== true || isRegisterFlow) {
+      return true;
+    }
+    return false;
+  };
+
   // Auth session detection
   useEffect(() => {
     supabase.auth.getSession().then(({ data: { session } }) => {
@@ -205,6 +238,15 @@ export default function App() {
         if (session.user.app_metadata?.provider === 'google') {
           supabase.auth.signOut();
           setCurrentUser(null);
+          setIsAuthenticated(false);
+          setIsAuthorized(false);
+          return;
+        }
+
+        // If user arrived via registration verification link and hasn't set their password,
+        // guard portal entry and keep them on SignInScreen to complete password creation
+        if (shouldRequirePasswordSetup(session.user)) {
+          setCurrentUser(session.user);
           setIsAuthenticated(false);
           setIsAuthorized(false);
           return;
@@ -230,6 +272,14 @@ export default function App() {
           return;
         }
 
+        // Guard against uncompleted password setup during registration flow
+        if (shouldRequirePasswordSetup(session.user)) {
+          setCurrentUser(session.user);
+          setIsAuthenticated(false);
+          setIsAuthorized(false);
+          return;
+        }
+
         setCurrentUser(session.user);
         setIsAuthenticated(true);
         const authorized = isSuperadminAuthorized(session.user.email);
@@ -245,7 +295,7 @@ export default function App() {
     });
 
     const handleAuthUrl = async (url) => {
-      if (!url) return;
+      if (!url || Platform.OS === 'web') return;
       try {
         const { queryParams } = Linking.parse(url);
         if (queryParams?.code) {
@@ -443,13 +493,18 @@ export default function App() {
   });
 
   const filteredVerifications = (analytics.recent_verifications || []).filter((v) => {
+    if (selectedFolderFilter && v.pipeline_id !== selectedFolderFilter && v.form_name !== selectedFolderFilter) {
+      return false;
+    }
     if (!verificationSearchQuery.trim()) return true;
     const q = verificationSearchQuery.toLowerCase();
     return (
       (v.extracted_name || '').toLowerCase().includes(q) ||
       (v.session_id || '').toLowerCase().includes(q) ||
       (v.document_type || '').toLowerCase().includes(q) ||
-      (v.id_number || '').toLowerCase().includes(q)
+      (v.id_number || '').toLowerCase().includes(q) ||
+      (v.form_name || '').toLowerCase().includes(q) ||
+      (v.pipeline_id || '').toLowerCase().includes(q)
     );
   });
 
@@ -706,6 +761,125 @@ export default function App() {
         </View>
       </View>
 
+      {/* 3B. FORM FOLDERS & SUBMISSIONS (Mirrors Admin Portal Folders -> Applicant Submissions) */}
+      <View style={styles.zdPanelCard}>
+        <View style={styles.zdPanelHeader}>
+          <View>
+            <Text style={styles.zdPanelTitle}>📁 Form Folders &amp; Submissions</Text>
+            <Text style={styles.zdPanelSubtitle}>
+              Each configured form acts as a folder containing candidate verification submissions ({(analytics.pipelines_summary || []).length} forms).
+            </Text>
+          </View>
+          {selectedFolderFilter && (
+            <TouchableOpacity
+              style={styles.zdSecondaryActionBtn}
+              onPress={() => setSelectedFolderFilter(null)}
+            >
+              <Text style={styles.zdSecondaryActionBtnText}>Clear Folder Filter ✕</Text>
+            </TouchableOpacity>
+          )}
+        </View>
+
+        <View style={styles.zdTableWrapper}>
+          {(analytics.pipelines_summary || []).length > 0 ? (
+            (analytics.pipelines_summary || []).map((folder, idx) => {
+              const isExpanded = expandedFolderPid === folder.pid;
+              const subs = folder.submissions || [];
+              return (
+                <View key={folder.pid || folder.session_id || idx} style={{ borderBottomWidth: 1, borderBottomColor: '#e2e8f0' }}>
+                  <TouchableOpacity
+                    style={[styles.zdTableRow, { borderBottomWidth: 0, backgroundColor: isExpanded ? '#f0fdfa' : '#ffffff' }]}
+                    onPress={() => setExpandedFolderPid(isExpanded ? null : folder.pid)}
+                  >
+                    <View style={{ flex: 2.6, flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                      <View style={[styles.zdTableIconBox, { backgroundColor: 'rgba(0, 128, 128, 0.08)' }]}>
+                        <Text style={{ fontSize: 16 }}>{isExpanded ? '📂' : '📁'}</Text>
+                      </View>
+                      <View>
+                        <Text style={styles.zdTableTitle}>{folder.name || 'Untitled form'}</Text>
+                        <Text style={styles.zdTablePid}>#{folder.pid}</Text>
+                      </View>
+                    </View>
+
+                    <View style={{ flex: 1.4 }}>
+                      <View style={{ backgroundColor: 'rgba(0, 128, 128, 0.08)', paddingHorizontal: 10, paddingVertical: 4, borderRadius: 20, alignSelf: 'flex-start' }}>
+                        <Text style={{ fontSize: 12, fontWeight: '700', color: '#008080' }}>
+                          {subs.length} {subs.length === 1 ? 'Submission' : 'Submissions'}
+                        </Text>
+                      </View>
+                    </View>
+
+                    <View style={{ flex: 1.2, alignItems: 'center' }}>
+                      <View style={{ backgroundColor: folder.status === 'published' ? '#ecfdf5' : '#fffbeb', paddingHorizontal: 8, paddingVertical: 3, borderRadius: 12 }}>
+                        <Text style={{ fontSize: 11, fontWeight: '700', color: folder.status === 'published' ? '#059669' : '#d97706' }}>
+                          {folder.status === 'published' ? 'Published' : 'Draft'}
+                        </Text>
+                      </View>
+                    </View>
+
+                    <View style={{ flex: 1.5, flexDirection: 'row', justifyContent: 'flex-end', gap: 8 }}>
+                      <TouchableOpacity
+                        style={styles.zdListManageBtn}
+                        onPress={() => setExpandedFolderPid(isExpanded ? null : folder.pid)}
+                      >
+                        <Text style={styles.zdListManageBtnText}>{isExpanded ? 'Hide Files ▲' : 'Open Folder ▼'}</Text>
+                      </TouchableOpacity>
+                    </View>
+                  </TouchableOpacity>
+
+                  {isExpanded && (
+                    <View style={{ backgroundColor: '#f8fafc', paddingHorizontal: 20, paddingVertical: 12, borderTopWidth: 1, borderTopColor: '#e2e8f0' }}>
+                      {subs.length === 0 ? (
+                        <Text style={{ fontSize: 12, color: '#64748b', fontStyle: 'italic' }}>
+                          No candidate submissions received inside this form folder yet.
+                        </Text>
+                      ) : (
+                        subs.map((sub, si) => (
+                          <View
+                            key={sub.session_id || si}
+                            style={{
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              paddingVertical: 8,
+                              borderBottomWidth: si < subs.length - 1 ? 1 : 0,
+                              borderBottomColor: '#e2e8f0'
+                            }}
+                          >
+                            <View style={{ flex: 2 }}>
+                              <Text style={{ fontSize: 13, fontWeight: '700', color: '#0f172a' }}>
+                                📄 {sub.extracted_name || 'Applicant'}
+                              </Text>
+                              <Text style={{ fontSize: 11, color: '#64748b', fontFamily: 'monospace' }}>
+                                {sub.session_id}
+                              </Text>
+                            </View>
+                            <Text style={{ flex: 1, fontSize: 12, color: '#008080', fontWeight: '700' }}>
+                              {(sub.document_type || 'ID').toUpperCase()}
+                            </Text>
+                            <Text style={{ flex: 1, fontSize: 12, fontFamily: 'monospace', color: '#334155' }}>
+                              {sub.id_number || 'Pending AI'}
+                            </Text>
+                            <Text style={{ flex: 1, fontSize: 11, fontWeight: '700', color: '#d97706', textAlign: 'right' }}>
+                              {sub.overall_status || 'PENDING'}
+                            </Text>
+                          </View>
+                        ))
+                      )}
+                    </View>
+                  )}
+                </View>
+              );
+            })
+          ) : (
+            <View style={styles.zdEmptyState}>
+              <Text style={styles.zdEmptyTitle}>No form folders configured yet</Text>
+              <Text style={styles.zdEmptySub}>Forms created in the Admin Studio will appear here with their submissions.</Text>
+            </View>
+          )}
+        </View>
+      </View>
+
       {/* 4. REAL RECENT VERIFICATION SESSIONS (From Supabase verifications) */}
       <View style={styles.zdPanelCard}>
         <View style={styles.zdPanelHeader}>
@@ -722,7 +896,7 @@ export default function App() {
             <Text style={{ fontSize: 14, color: '#94a3b8', marginRight: 8 }}>🔍</Text>
             <TextInput
               style={styles.zdDirectorySearchInput}
-              placeholder="Search candidate name, session ID, doc type..."
+              placeholder="Search candidate name, form folder, session ID, doc type..."
               placeholderTextColor="#94a3b8"
               value={verificationSearchQuery}
               onChangeText={setVerificationSearchQuery}
@@ -733,11 +907,12 @@ export default function App() {
         <View style={styles.zdTableWrapper}>
           <View style={styles.zdTableHeader}>
             <Text style={[styles.zdTableTh, { flex: 2.2 }]}>Candidate / Extracted Name</Text>
-            <Text style={[styles.zdTableTh, { flex: 1.2 }]}>Document Type</Text>
-            <Text style={[styles.zdTableTh, { flex: 1.8 }]}>ID Number / Session</Text>
+            <Text style={[styles.zdTableTh, { flex: 1.5 }]}>Form Folder</Text>
+            <Text style={[styles.zdTableTh, { flex: 1.1 }]}>Document Type</Text>
+            <Text style={[styles.zdTableTh, { flex: 1.5 }]}>ID Number / Session</Text>
             <Text style={[styles.zdTableTh, { flex: 1, textAlign: 'center' }]}>OCR Score</Text>
             <Text style={[styles.zdTableTh, { flex: 1.2, textAlign: 'center' }]}>Status</Text>
-            <Text style={[styles.zdTableTh, { flex: 1.4, textAlign: 'right' }]}>Processed</Text>
+            <Text style={[styles.zdTableTh, { flex: 1.2, textAlign: 'right' }]}>Processed</Text>
           </View>
 
           {filteredVerifications.length > 0 ? (
@@ -753,7 +928,18 @@ export default function App() {
                   </View>
                 </View>
 
-                <View style={{ flex: 1.2 }}>
+                <View style={{ flex: 1.5 }}>
+                  <TouchableOpacity
+                    onPress={() => setSelectedFolderFilter(selectedFolderFilter === v.pipeline_id ? null : v.pipeline_id)}
+                    style={{ backgroundColor: '#f0fdfa', borderWidth: 1, borderColor: '#99f6e4', paddingHorizontal: 8, paddingVertical: 3, borderRadius: 6, alignSelf: 'flex-start' }}
+                  >
+                    <Text style={{ fontSize: 11, fontWeight: '700', color: '#0f766e' }} numberOfLines={1}>
+                      📁 {v.form_name || v.pipeline_id || 'Direct'}
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+
+                <View style={{ flex: 1.1 }}>
                   <View style={{ backgroundColor: '#f1f5f9', paddingHorizontal: 8, paddingVertical: 3, borderRadius: 6, alignSelf: 'flex-start' }}>
                     <Text style={{ fontSize: 11, fontWeight: '700', color: '#008080', textTransform: 'uppercase' }}>
                       {v.document_type || 'ID Card'}
@@ -761,7 +947,7 @@ export default function App() {
                   </View>
                 </View>
 
-                <View style={{ flex: 1.8 }}>
+                <View style={{ flex: 1.5 }}>
                   <Text style={{ fontSize: 13, fontFamily: 'monospace', color: '#334155' }}>
                     {v.id_number || 'Extracted via OCR'}
                   </Text>
@@ -805,7 +991,7 @@ export default function App() {
                   </View>
                 </View>
 
-                <View style={{ flex: 1.4, alignItems: 'flex-end' }}>
+                <View style={{ flex: 1.2, alignItems: 'flex-end' }}>
                   <Text style={{ fontSize: 11, color: '#64748b' }}>
                     {v.created_at ? new Date(v.created_at).toLocaleDateString() : 'Recent'}
                   </Text>

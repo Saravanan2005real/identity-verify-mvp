@@ -108,8 +108,10 @@ try:
     import numpy as np
     import base64
     from datetime import datetime
-    from flask import Flask, request, jsonify, send_from_directory, render_template_string
-    from flask_cors import CORS
+    from fastapi import FastAPI, Request
+    from fastapi.responses import JSONResponse, HTMLResponse, FileResponse
+    from fastapi.middleware.cors import CORSMiddleware
+    from starlette.concurrency import run_in_threadpool
     from PIL import Image
     import paddle
     from paddleocr import PaddleOCR
@@ -189,8 +191,17 @@ paddlex_logger.setLevel(logging.ERROR)
 for handler in paddlex_logger.handlers:
     paddlex_logger.removeHandler(handler)
 
-app = Flask(__name__)
-from werkzeug.utils import secure_filename
+def secure_filename(filename: str) -> str:
+    """Sanitize uploaded/requested filenames against path traversal without Werkzeug."""
+    s = str(filename or "").strip()
+    for sep in ("/", "\\"):
+        s = s.replace(sep, " ")
+    parts = [p for p in s.split() if p]
+    cleaned = "_".join(re.sub(r"[^A-Za-z0-9_.-]", "", p) for p in parts).lstrip(".")
+    return "" if cleaned in ("", ".", "..") else cleaned
+
+
+app = FastAPI(title="Verifyyy AI OCR & Biometrics Engine", version="1.0.0")
 import auth_validator
 
 # Validate security configuration immediately at application initialization
@@ -203,19 +214,41 @@ ALLOWED_ORIGINS = [
     "http://127.0.0.1:8081",
     "http://127.0.0.1:8082",
     "http://127.0.0.1:5174",
-    r"https?://.*\.loca\.lt",
 ]
-CORS(app, origins=ALLOWED_ORIGINS, supports_credentials=True)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_origin_regex=r"https?://.*\.loca\.lt",
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 # 10MB Request payload limit to prevent memory exhaustion / DoS
-app.config['MAX_CONTENT_LENGTH'] = 10 * 1024 * 1024
+MAX_CONTENT_LENGTH = 10 * 1024 * 1024
+
+
+@app.middleware("http")
+async def enforce_max_content_length(request: Request, call_next):
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > MAX_CONTENT_LENGTH:
+                return JSONResponse(
+                    {"status": "error", "message": "Request payload exceeds 10MB limit"},
+                    status_code=413,
+                )
+        except ValueError:
+            pass
+    return await call_next(request)
+
 
 # Ensure upload directory exists — use an absolute path so the folder is always
 # python_backend/ocr_uploads/ regardless of the working directory at launch time.
 UPLOAD_FOLDER = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'ocr_uploads')
 UPLOAD_FOLDER = os.path.abspath(UPLOAD_FOLDER)
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
-app.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
+app.state.upload_folder = UPLOAD_FOLDER
 
 
 def _save_jpg(path: str, img) -> bool:
@@ -1094,7 +1127,22 @@ else:
     except Exception:
         pass
 
-ocr = PaddleOCR(use_textline_orientation=True, lang="en", enable_mkldnn=False)
+from concurrent.futures import ThreadPoolExecutor
+
+_OCR_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="paddleocr")
+
+
+def _init_paddle_ocr():
+    return PaddleOCR(use_textline_orientation=True, lang="en", enable_mkldnn=False)
+
+
+# Initialize PaddleOCR inside its dedicated single-worker thread so C++ thread-local
+# predictor state always executes on the same OS thread that created it (safe under ASGI & Windows).
+ocr = _OCR_EXECUTOR.submit(_init_paddle_ocr).result()
+
+
+def _ocr_infer(image_path: str):
+    return _OCR_EXECUTOR.submit(lambda: ocr.ocr(image_path)).result()
 
 
 
@@ -1465,7 +1513,7 @@ def _square_face_crop_coords(x1, y1, x2, y2, iw, ih, mode="doc"):
 
 def _save_debug_crop(crop):
     try:
-        path = os.path.join(app.config.get("UPLOAD_FOLDER") or UPLOAD_FOLDER, "debug_crop.jpg")
+        path = os.path.join(UPLOAD_FOLDER, "debug_crop.jpg")
         cv2.imwrite(path, crop)
     except Exception:
         pass
@@ -2079,7 +2127,7 @@ def _ocr_aadhaar_number_from_roi(img_np, upload_folder, filename_stem):
     tmp = os.path.join(upload_folder, f"_aadhaar_roi_{filename_stem}.jpg")
     try:
         cv2.imwrite(tmp, roi)
-        ocr_result = ocr.ocr(tmp)
+        ocr_result = _ocr_infer(tmp)
         lines, _scores = _extract_paddle_lines(ocr_result)
         num, valid = _pick_aadhaar_number(lines)
         return num, valid, lines
@@ -2490,7 +2538,7 @@ def _score_ocr_parse(parsed_fields, avg_confidence, text_lines):
 
 def run_paddle_ocr_on_image(img_np, tmp_path, hinted_type=None):
     cv2.imwrite(tmp_path, img_np)
-    ocr_result = ocr.ocr(tmp_path)
+    ocr_result = _ocr_infer(tmp_path)
     lines, scores = _extract_paddle_lines(ocr_result)
     avg_conf = float(np.mean(scores)) if scores else 0.0
     parsed = parse_id_document(lines, hinted_type=hinted_type)
@@ -2612,18 +2660,19 @@ def load_cv_image(file_path: str):
     return img if img is not None else None
 
 
-@app.route('/health')
+@app.get('/health')
 def ocr_health():
-    return jsonify({"status": "ok", "service": "ocr"})
+    return JSONResponse({"status": "ok", "service": "ocr"})
 
 
-@app.route('/')
+@app.get('/')
 def index():
-    return render_template_string(HTML_TEMPLATE)
+    return HTMLResponse(content=HTML_TEMPLATE)
 
-@app.route('/live')
+
+@app.get('/live')
 def live_verification():
-    return render_template_string(STEP2_HTML_TEMPLATE)
+    return HTMLResponse(content=STEP2_HTML_TEMPLATE)
 
 _RECENT_OCR_FACES = []
 
@@ -2650,7 +2699,7 @@ def _resolve_upload_face_path(filename):
         pass
     if not name or name in (".", ".."):
         return None
-    path = os.path.join(app.config["UPLOAD_FOLDER"], name)
+    path = os.path.join(UPLOAD_FOLDER, name)
     return path if os.path.isfile(path) else None
 
 
@@ -2809,6 +2858,24 @@ def _verify_face_pair(path_a, path_b):
     return _opencv_face_match_fallback(img_a, img_b)
 
 
+def _update_form_submission_ai(submission_session_id: str, fields_update: dict, auth_token: str = None) -> dict:
+    """Persist OCR / biometric inspection results onto `public.form_submissions` by session_id."""
+    try:
+        from supabase_client import is_configured, SUPABASE_URL, _get_headers
+        import urllib.request, urllib.parse
+        if not is_configured():
+            return {"status": "unconfigured", "table": "form_submissions"}
+        url = f"{SUPABASE_URL}/rest/v1/form_submissions?session_id=eq.{urllib.parse.quote(str(submission_session_id))}"
+        headers = _get_headers(auth_token)
+        headers["Prefer"] = "return=minimal"
+        req = urllib.request.Request(url, data=json.dumps(fields_update).encode("utf-8"), headers=headers, method="PATCH")
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            return {"status": "success", "table": "form_submissions", "http_status": resp.status}
+    except Exception as e:
+        print(f"[Supabase form_submissions AI sync warning]: {e}")
+        return {"status": "warning", "table": "form_submissions", "message": str(e)}
+
+
 def _collect_reference_faces(data):
     """
     Uploaded-document face crops used as Step-1 / Step-3 references.
@@ -2906,218 +2973,245 @@ def _cross_verify_uploaded_vs_live(refs, holder_filename, id_filename):
     }
 
 
-@app.route('/api/v1/live_verify', methods=['POST'])
-def live_verify_api():
-    caller_type, user_info, tenant_id, auth_token, auth_error = _extract_caller_auth(request)
+async def _read_json_safe(req: Request):
+    try:
+        return await req.json()
+    except Exception:
+        return None
+
+
+@app.post('/api/v1/live_verify')
+async def live_verify_api(request: Request):
+    data = await _read_json_safe(request)
+    caller_type, user_info, tenant_id, auth_token, auth_error = _extract_caller_auth(request, json_body=data)
 
     if auth_error == "service_unavailable":
-        return jsonify({"status": "error", "message": "Authentication service temporarily unavailable"}), 503
+        return JSONResponse({"status": "error", "message": "Authentication service temporarily unavailable"}, status_code=503)
     if not caller_type:
-        return jsonify({"status": "error", "message": "Authentication required for live verification"}), 401
+        return JSONResponse({"status": "error", "message": "Authentication required for live verification"}, status_code=401)
     if not tenant_id:
-        return jsonify({"status": "error", "message": "Tenant identification required"}), 403
+        return JSONResponse({"status": "error", "message": "Tenant identification required"}, status_code=403)
 
     effective_tenant = tenant_id
-
-    referer = request.headers.get("Referer", "")
-    is_safe_origin = any(referer.startswith(origin) for origin in ALLOWED_ORIGINS if isinstance(origin, str) and not origin.startswith("r")) or ".loca.lt" in referer
-    raw_token = request.headers.get("X-Applicant-Token") or request.args.get("applicant_token") or (request.json.get("applicant_token") if request.is_json and request.json else None)
+    raw_token = (
+        request.headers.get("X-Applicant-Token")
+        or request.query_params.get("applicant_token")
+        or (data.get("applicant_token") if isinstance(data, dict) else None)
+    )
 
     # Workflow Step Enforcement: Check if live verification is allowed for this applicant token
     if caller_type == "applicant":
         if raw_token:
             total_reqs = auth_validator.record_applicant_request(raw_token)
             if total_reqs > 20:
-                return jsonify({
+                return JSONResponse({
                     "status": "error",
                     "message": "Too many requests. Hard cap of 20 requests exceeded for this session."
-                }), 429
+                }, status_code=429)
         if not auth_validator.check_step_allowed(user_info, "LIVE_VERIFY"):
-            return jsonify({"status": "error", "message": "Live face verification is not permitted in this pipeline."}), 403
+            return JSONResponse({"status": "error", "message": "Live face verification is not permitted in this pipeline."}, status_code=403)
 
         # Prerequisite Enforcement: If pipeline contains document step (PAN/AADHAAR), applicant must have completed OCR first
         allowed = user_info.get("allowed_steps", [])
         has_doc_step = any("_FACE" in a or a in ("PAN", "AADHAAR") for a in allowed)
         completed = set(user_info.get("completed_steps", []))
         if has_doc_step and "OCR" not in completed and "PAN" not in completed and "AADHAAR" not in completed:
-            return jsonify({
+            return JSONResponse({
                 "status": "error",
                 "message": "Mandatory prerequisite step (Document OCR) must be completed before live face verification."
-            }), 400
+            }, status_code=400)
 
-    data = request.json
     if not data or 'image' not in data:
-        return jsonify({"error": "No image data provided"}), 400
-        
-    try:
-        raw_image = data['image']
-        image_data = raw_image.split(',', 1)[1] if ',' in raw_image else raw_image
-        img_bytes = base64.b64decode(image_data)
-        np_arr = np.frombuffer(img_bytes, np.uint8)
-        img = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
-        
-        if img is None:
-            return jsonify({"error": "Invalid image data"}), 400
+        return JSONResponse({"error": "No image data provided"}, status_code=400)
 
-        filename_id = str(uuid.uuid4())
-        
-        # User requested to ONLY capture the live face, no cards needed
-        holder_face, holder_meta = extract_and_align_face(img, img)
-        
-        holder_filename = None
-        if holder_face is not None:
-            holder_filename = f"live_holder_{filename_id}.jpg"
-            holder_path = os.path.join(app.config['UPLOAD_FOLDER'], holder_filename)
-            if not _save_jpg(holder_path, holder_face):
-                holder_filename = None
-
-        refs = _collect_reference_faces(data)
-        match_info = _cross_verify_uploaded_vs_live(refs, holder_filename, None)
-        
-        from quality import assess_live_frame
-        quality = assess_live_frame(img)
-        
-        step41_complete = holder_filename is not None
-
-        # Supabase Sync Payload
-        supabase_sync_res = {"status": "skipped"}
+    def _run_live_verify_sync():
         try:
-            from supabase_client import upsert_verification_record
-            if caller_type == "applicant":
-                session_id = user_info.get("pid") or filename_id
-                external_ref = (user_info or {}).get("external_ref") if isinstance(user_info, dict) else None
-            else:
-                session_id = filename_id
-                external_ref = ((data or {}).get("external_ref") or "").strip() or None
-            
-            fm_step3 = match_info.get("step3_face_matches", []) if isinstance(match_info, dict) else []
-            fm_first = fm_step3[0] if (isinstance(fm_step3, list) and len(fm_step3) > 0) else {}
-            
-            verified = bool(match_info.get("face_match") if isinstance(match_info, dict) else False)
-            if not verified and isinstance(fm_first, dict):
-                verified = bool(fm_first.get("verified"))
+            raw_image = data['image']
+            image_data = raw_image.split(',', 1)[1] if ',' in raw_image else raw_image
+            img_bytes = base64.b64decode(image_data)
+            np_arr = np.frombuffer(img_bytes, np.uint8)
+            img = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
 
+            if img is None:
+                return JSONResponse({"error": "Invalid image data"}, status_code=400)
+
+            filename_id = str(uuid.uuid4())
+
+            # User requested to ONLY capture the live face, no cards needed
+            holder_face, holder_meta = extract_and_align_face(img, img)
+
+            holder_filename = None
+            if holder_face is not None:
+                holder_filename = f"live_holder_{filename_id}.jpg"
+                holder_path = os.path.join(UPLOAD_FOLDER, holder_filename)
+                if not _save_jpg(holder_path, holder_face):
+                    holder_filename = None
+
+            refs = _collect_reference_faces(data)
+            match_info = _cross_verify_uploaded_vs_live(refs, holder_filename, None)
+
+            from quality import assess_live_frame
+            quality = assess_live_frame(img)
+
+            step41_complete = holder_filename is not None
+
+            # Supabase Sync Payload
+            supabase_sync_res = {"status": "skipped"}
             signed_holder_url = auth_validator.generate_signed_asset_url(holder_filename, effective_tenant, ttl_seconds=900) if holder_filename else None
+            submission_session_id = ((data or {}).get("submission_session_id") or "").strip() if isinstance(data, dict) else ""
+            is_admin_submission_review = bool(submission_session_id) and (
+                caller_type == "authenticated" or (not raw_token and auth_validator.local_fallback_allowed())
+            )
+            try:
+                from supabase_client import upsert_verification_record
+                if caller_type == "applicant":
+                    session_id = user_info.get("pid") or filename_id
+                    external_ref = (user_info or {}).get("external_ref") if isinstance(user_info, dict) else None
+                else:
+                    session_id = filename_id
+                    external_ref = ((data or {}).get("external_ref") or "").strip() or None
 
-            sb_payload = {
+                fm_step3 = match_info.get("step3_face_matches", []) if isinstance(match_info, dict) else []
+                fm_first = fm_step3[0] if (isinstance(fm_step3, list) and len(fm_step3) > 0) else {}
+
+                verified = bool(match_info.get("face_match") if isinstance(match_info, dict) else False)
+                if not verified and isinstance(fm_first, dict):
+                    verified = bool(fm_first.get("verified"))
+
+                if is_admin_submission_review:
+                    supabase_sync_res = _update_form_submission_ai(
+                        submission_session_id,
+                        {
+                            "face_match_verified": verified,
+                            "liveness_verified": step41_complete,
+                        },
+                        auth_token=auth_token,
+                    )
+                else:
+                    sb_payload = {
+                        "session_id": session_id,
+                        "tenant_id": effective_tenant,
+                        "face_match_verified": verified,
+                        "face_match_distance": fm_first.get("distance") if isinstance(fm_first, dict) else None,
+                        "face_match_threshold": fm_first.get("threshold") if isinstance(fm_first, dict) else None,
+                        "liveness_verified": step41_complete,
+                        "liveness_score": float(quality.get("sharpness", 0.0)) if isinstance(quality, dict) else 0.0,
+                        "overall_status": "SUCCESS" if (verified and step41_complete) else "COMPLETED",
+                        "live_holder_face_url": holder_filename,
+                    }
+                    if external_ref:
+                        sb_payload["external_ref"] = external_ref
+                    supabase_sync_res = upsert_verification_record(sb_payload, auth_token=auth_token)
+            except Exception as sb_err:
+                print(f"[Supabase Sync Error in live_verify]: {sb_err}")
+                supabase_sync_res = {"status": "error", "message": str(sb_err)}
+
+            sync_status = (supabase_sync_res or {}).get("status")
+            if not is_admin_submission_review and sync_status not in ("success", "unconfigured"):
+                if caller_type == "applicant" and raw_token:
+                    auth_validator.rollback_applicant_attempt(raw_token)
+                return JSONResponse({
+                    "status": "error",
+                    "message": "Verification record synchronization failed. Please retry your request."
+                }, status_code=502)
+
+            if caller_type == "applicant" and raw_token and step41_complete:
+                auth_validator.record_applicant_step_completion(raw_token, "LIVE_VERIFY")
+                if auth_validator.is_workflow_complete(raw_token):
+                    if not auth_validator.revoke_applicant_token(raw_token):
+                        return JSONResponse({"status": "error", "message": "Failed to persist session revocation"}, status_code=503)
+
+            return JSONResponse(_json_safe({
+                "status": "success" if step41_complete else "incomplete",
                 "session_id": session_id,
-                "tenant_id": effective_tenant,
-                "face_match_verified": verified,
-                "face_match_distance": fm_first.get("distance") if isinstance(fm_first, dict) else None,
-                "face_match_threshold": fm_first.get("threshold") if isinstance(fm_first, dict) else None,
-                "liveness_verified": step41_complete,
-                "liveness_score": float(quality.get("sharpness", 0.0)) if isinstance(quality, dict) else 0.0,
-                "overall_status": "SUCCESS" if (verified and step41_complete) else "COMPLETED",
-                "live_holder_face_url": holder_filename,
-            }
-            if external_ref:
-                sb_payload["external_ref"] = external_ref
-            supabase_sync_res = upsert_verification_record(sb_payload, auth_token=auth_token)
-        except Exception as sb_err:
-            print(f"[Supabase Sync Error in live_verify]: {sb_err}")
-            supabase_sync_res = {"status": "error", "message": str(sb_err)}
+                "step41_complete": step41_complete,
+                "step41_missing": [] if step41_complete else ["holder_face"],
+                "quality": quality,
+                "document_detected": False,
+                "ocr_pass": None,
+                "raw_text": [],
+                "ocr_confidence": 0,
+                "parsed_fields": {},
+                "processed_image_url": None,
+                "holder_face_image_url": signed_holder_url,
+                "holder_face_source": holder_meta.get("source") if holder_meta else None,
+                "id_face_image_url": None,
+                "id_face_source": None,
+                "step3_face_matches": match_info.get("step3_face_matches", []) if isinstance(match_info, dict) else match_info,
+                "live_vs_id_match": None,
+                "supabase_sync": supabase_sync_res,
+            }))
 
-        sync_status = (supabase_sync_res or {}).get("status")
-        if sync_status not in ("success", "unconfigured"):
-            if caller_type == "applicant" and raw_token:
-                auth_validator.rollback_applicant_attempt(raw_token)
-            return jsonify({
-                "status": "error",
-                "message": "Verification record synchronization failed. Please retry your request."
-            }), 502
+        except Exception as e:
+            return JSONResponse({"status": "failed", "error": "An error occurred during live face verification"}, status_code=500)
 
-        if caller_type == "applicant" and raw_token and step41_complete:
-            auth_validator.record_applicant_step_completion(raw_token, "LIVE_VERIFY")
-            if auth_validator.is_workflow_complete(raw_token):
-                if not auth_validator.revoke_applicant_token(raw_token):
-                    return jsonify({"status": "error", "message": "Failed to persist session revocation"}), 503
-
-        return jsonify(_json_safe({
-            "status": "success" if step41_complete else "incomplete",
-            "session_id": session_id,
-            "step41_complete": step41_complete,
-            "step41_missing": [] if step41_complete else ["holder_face"],
-            "quality": quality,
-            "document_detected": False,
-            "ocr_pass": None,
-            "raw_text": [],
-            "ocr_confidence": 0,
-            "parsed_fields": {},
-            "processed_image_url": None,
-            "holder_face_image_url": signed_holder_url,
-            "holder_face_source": holder_meta.get("source") if holder_meta else None,
-            "id_face_image_url": None,
-            "id_face_source": None,
-            "step3_face_matches": match_info.get("step3_face_matches", []) if isinstance(match_info, dict) else match_info,
-            "live_vs_id_match": None,
-            "supabase_sync": supabase_sync_res,
-        }))
-
-    except Exception as e:
-        return jsonify({"status": "failed", "error": "An error occurred during live face verification"}), 500
+    return await run_in_threadpool(_run_live_verify_sync)
 
 
-@app.route('/api/v1/live_face_check', methods=['POST'])
-def live_face_check_api():
+@app.post('/api/v1/live_face_check')
+async def live_face_check_api(request: Request):
     """Step 4.1 lightweight check: is a real person in front of the camera, and
     are they holding an ID card with a printed photo?
 
     Deliberately skips OCR and face matching so the portal can stay responsive:
     it only runs face detection on the captured frame.
     """
-    data = request.json
+    data = await _read_json_safe(request)
     if not data or 'image' not in data:
-        return jsonify({"error": "No image data provided"}), 400
+        return JSONResponse({"error": "No image data provided"}, status_code=400)
 
-    try:
-        raw_image = data['image']
-        image_data = raw_image.split(',', 1)[1] if ',' in raw_image else raw_image
-        img_bytes = base64.b64decode(image_data)
-        np_arr = np.frombuffer(img_bytes, np.uint8)
-        img = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
-        if img is None:
-            return jsonify({"error": "Invalid image data"}), 400
+    def _run_live_face_check_sync():
+        try:
+            raw_image = data['image']
+            image_data = raw_image.split(',', 1)[1] if ',' in raw_image else raw_image
+            img_bytes = base64.b64decode(image_data)
+            np_arr = np.frombuffer(img_bytes, np.uint8)
+            img = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
+            if img is None:
+                return JSONResponse({"error": "Invalid image data"}, status_code=400)
 
-        filename_id = str(uuid.uuid4())
-        id_face, id_meta, holder_face, holder_meta = extract_holder_and_id_card_faces(img, None, False)
+            filename_id = str(uuid.uuid4())
+            id_face, id_meta, holder_face, holder_meta = extract_holder_and_id_card_faces(img, None, False)
 
-        holder_filename = None
-        if holder_face is not None:
-            holder_filename = f"live_holder_{filename_id}.jpg"
-            if not _save_jpg(os.path.join(app.config['UPLOAD_FOLDER'], holder_filename), holder_face):
-                holder_filename = None
+            holder_filename = None
+            if holder_face is not None:
+                holder_filename = f"live_holder_{filename_id}.jpg"
+                if not _save_jpg(os.path.join(UPLOAD_FOLDER, holder_filename), holder_face):
+                    holder_filename = None
 
-        id_filename = None
-        if id_face is not None:
-            id_filename = f"live_idface_{filename_id}.jpg"
-            if not _save_jpg(os.path.join(app.config['UPLOAD_FOLDER'], id_filename), id_face):
-                id_filename = None
+            id_filename = None
+            if id_face is not None:
+                id_filename = f"live_idface_{filename_id}.jpg"
+                if not _save_jpg(os.path.join(UPLOAD_FOLDER, id_filename), id_face):
+                    id_filename = None
 
-        from quality import assess_live_frame
-        quality = assess_live_frame(img)
+            from quality import assess_live_frame
+            quality = assess_live_frame(img)
 
-        caller_type, user_info, tenant_id, auth_token, auth_error = _extract_caller_auth(request)
-        person_face_url = auth_validator.generate_signed_asset_url(holder_filename, tenant_id, ttl_seconds=900) if (holder_filename and tenant_id) else None
-        id_card_face_url = auth_validator.generate_signed_asset_url(id_filename, tenant_id, ttl_seconds=900) if (id_filename and tenant_id) else None
+            caller_type, user_info, tenant_id, auth_token, auth_error = _extract_caller_auth(request, json_body=data)
+            person_face_url = auth_validator.generate_signed_asset_url(holder_filename, tenant_id, ttl_seconds=900) if (holder_filename and tenant_id) else None
+            id_card_face_url = auth_validator.generate_signed_asset_url(id_filename, tenant_id, ttl_seconds=900) if (id_filename and tenant_id) else None
 
-        person_detected = holder_face is not None
-        return jsonify(_json_safe({
-            "status": "success" if person_detected else "no_face",
-            "person_detected": person_detected,
-            "person_confidence": holder_meta.get("confidence"),
-            "person_face_image_url": person_face_url,
-            "id_card_photo_detected": id_face is not None,
-            "id_card_photo_confidence": id_meta.get("confidence"),
-            "id_card_face_image_url": id_card_face_url,
-            "faces_found": (1 if holder_face is not None else 0) + (1 if id_face is not None else 0),
-            "quality": quality,
-            "detector": holder_meta.get("source") or id_meta.get("source") or "none",
-        }))
+            person_detected = holder_face is not None
+            return JSONResponse(_json_safe({
+                "status": "success" if person_detected else "no_face",
+                "person_detected": person_detected,
+                "person_confidence": holder_meta.get("confidence"),
+                "person_face_image_url": person_face_url,
+                "id_card_photo_detected": id_face is not None,
+                "id_card_photo_confidence": id_meta.get("confidence"),
+                "id_card_face_image_url": id_card_face_url,
+                "faces_found": (1 if holder_face is not None else 0) + (1 if id_face is not None else 0),
+                "quality": quality,
+                "detector": holder_meta.get("source") or id_meta.get("source") or "none",
+            }))
 
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        return jsonify({"status": "failed", "error": str(e)}), 500
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            return JSONResponse({"status": "failed", "error": str(e)}, status_code=500)
+
+    return await run_in_threadpool(_run_live_face_check_sync)
 
 
 def _is_doc_detected_and_fields_parsed(detected_doc_type: str, fields: dict, quality_report: dict = None) -> bool:
@@ -3156,61 +3250,67 @@ def _is_doc_detected_and_fields_parsed(detected_doc_type: str, fields: dict, qua
 
 ALLOWED_IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.pdf'}
 
-@app.route('/api/v1/ocr', methods=['POST'])
-def run_ocr():
+@app.post('/api/v1/ocr')
+async def run_ocr(request: Request):
     caller_type, user_info, tenant_id, auth_token, auth_error = _extract_caller_auth(request)
 
     # Authentication failure — fail closed regardless of headers.
     # Referer is NOT treated as authentication. Spoofing a Referer header is trivial.
     if auth_error == "service_unavailable":
-        return jsonify({"status": "error",
-                        "message": "Authentication service temporarily unavailable"}), 503
+        return JSONResponse({"status": "error",
+                             "message": "Authentication service temporarily unavailable"}, status_code=503)
     if not caller_type:
-        return jsonify({"status": "error",
-                        "message": "Authentication required to perform OCR"}), 401
+        return JSONResponse({"status": "error",
+                             "message": "Authentication required to perform OCR"}, status_code=401)
     if not tenant_id:
-        return jsonify({"status": "error",
-                        "message": "Tenant identification required"}), 403
+        return JSONResponse({"status": "error",
+                             "message": "Tenant identification required"}, status_code=403)
 
     effective_tenant = tenant_id
+    try:
+        form = await request.form()
+    except Exception:
+        form = {}
 
-    hinted_type = (request.form.get("document_type") or "").strip().upper() or None
-    raw_token = request.headers.get("X-Applicant-Token") or request.args.get("applicant_token")
+    hinted_type = (str(form.get("document_type") or "")).strip().upper() or None
+    raw_token = request.headers.get("X-Applicant-Token") or request.query_params.get("applicant_token")
 
     # Workflow Step Enforcement and Attempt Cap (max 5 attempts per token, hard cap of 20 total requests)
     if caller_type == "applicant":
         if raw_token:
             total_reqs = auth_validator.record_applicant_request(raw_token)
             if total_reqs > 20:
-                return jsonify({
+                return JSONResponse({
                     "status": "error",
                     "message": "Too many requests. Hard cap of 20 requests exceeded for this session."
-                }), 429
+                }, status_code=429)
             attempts = auth_validator.record_applicant_attempt(raw_token)
             if attempts > 5:
-                return jsonify({
+                return JSONResponse({
                     "status": "error",
                     "message": "Too many attempts. Maximum of 5 attempts exceeded for this session."
-                }), 429
+                }, status_code=429)
         target_step = hinted_type or "PAN"
         if not auth_validator.check_step_allowed(user_info, target_step):
-            return jsonify({"status": "error", "message": f"Step '{target_step}' is not permitted in this verification pipeline."}), 403
+            return JSONResponse({"status": "error", "message": f"Step '{target_step}' is not permitted in this verification pipeline."}, status_code=403)
 
-    if 'file' not in request.files:
-        return jsonify({"error": "No file uploaded"}), 400
-        
-    file = request.files['file']
-    if not file or file.filename == '':
-        return jsonify({"error": "No file selected"}), 400
+    if 'file' not in form:
+        return JSONResponse({"error": "No file uploaded"}, status_code=400)
+
+    file = form['file']
+    if not file or not getattr(file, 'filename', ''):
+        return JSONResponse({"error": "No file selected"}, status_code=400)
 
     ext = os.path.splitext(file.filename)[1].lower()
     if ext not in ALLOWED_IMAGE_EXTENSIONS:
-        return jsonify({"error": f"Invalid file type. Allowed: {', '.join(sorted(ALLOWED_IMAGE_EXTENSIONS))}"}), 400
+        return JSONResponse({"error": f"Invalid file type. Allowed: {', '.join(sorted(ALLOWED_IMAGE_EXTENSIONS))}"}, status_code=400)
 
     raw_safe_name = secure_filename(file.filename) or f"upload{ext}"
     filename = f"{uuid.uuid4()}_{raw_safe_name}"
-    file_path = os.path.join(app.config['UPLOAD_FOLDER'], filename)
-    file.save(file_path)
+    file_path = os.path.join(UPLOAD_FOLDER, filename)
+    file_bytes = await file.read()
+    with open(file_path, "wb") as f_out:
+        f_out.write(file_bytes)
 
     # Magic byte validation to prevent MIME-type spoofing
     if not auth_validator.validate_file_content_and_magic(file_path):
@@ -3219,155 +3319,176 @@ def run_ocr():
                 os.remove(file_path)
         except Exception:
             pass
-        return jsonify({"error": "File content does not match allowed image or PDF format."}), 400
+        return JSONResponse({"error": "File content does not match allowed image or PDF format."}, status_code=400)
 
-    hinted_type = (request.form.get("document_type") or "").strip().upper() or None
+    submission_session_id = (str(form.get("submission_session_id") or "")).strip()
+    external_ref_form = (str(form.get("external_ref") or "")).strip() or None
 
-    try:
-        img = load_cv_image(file_path)
-        if img is None:
-            return jsonify({"error": "Invalid image or PDF format"}), 400
-
-        # Step 1: Quality Check
-        quality_report = check_image_quality(img)
-
-        # Step 2: Document Detection & Warp
-        warped_img, warped_ok = detect_and_warp_document(img)
-
-        stem = os.path.splitext(filename)[0]
-
-        # Step 3: Face extraction pipeline (same rules as Step 4.1)
-        # Input -> preprocess (resize/perspective) -> RetinaFace -> bbox -> crop ->
-        # align (eye landmarks) -> resize 112x112 -> save temp image.
-        face_img, face_meta = extract_and_align_face(img, img)  # Use original unwarped image to prevent aspect ratio distortion
-        face_filename = None
-        if face_img is not None:
-            candidate = f"id_face_{stem}.jpg"
-            face_path = os.path.join(app.config['UPLOAD_FOLDER'], candidate)
-            if _save_jpg(face_path, face_img):
-                face_filename = candidate
-                _remember_ocr_face(face_filename)
-
-        # Step 4: OCR-safe enhance + dual-pass PaddleOCR (mild vs raw)
-        processed_img, extracted_lines, confidence_scores, avg_confidence, parsed_fields, ocr_pass = best_ocr_pass(
-            warped_img, app.config['UPLOAD_FOLDER'], stem, hinted_type=hinted_type
-        )
-
-        # Save the pipeline image used for the winning OCR pass
-        pipeline_filename = f"processed_{stem}.jpg"
-        pipeline_path = os.path.join(app.config['UPLOAD_FOLDER'], pipeline_filename)
-        if not _save_jpg(pipeline_path, processed_img):
-            return jsonify({"status": "failed", "error": "Failed to save OCR processed image"}), 500
-
-        # Retention Policy: Clean up raw full-document upload file after processing
+    def _run_ocr_sync():
         try:
-            if os.path.exists(file_path):
-                os.remove(file_path)
-        except Exception as rm_err:
-            print(f"[Retention Cleanup Notice]: {rm_err}")
+            img = load_cv_image(file_path)
+            if img is None:
+                return JSONResponse({"error": "Invalid image or PDF format"}, status_code=400)
 
-        # Mask sensitive identity numbers in responses & database records
-        fields = dict(parsed_fields or {})
-        detected_doc_type = (
-            fields.get("document_type")
-            or ("pan" if fields.get("pan_number")
-                else ("aadhaar" if fields.get("aadhaar_number")
-                      else ("dl" if fields.get("dl_number")
-                            else ("voter_id" if fields.get("id_number") or fields.get("voter_id")
-                                  else "unknown"))))
-        ).lower()
-        raw_id_num = fields.get("aadhaar_number") or fields.get("pan_number") or fields.get("id_number") or fields.get("dl_number")
-        masked_id_num = auth_validator.mask_identity_number(raw_id_num, detected_doc_type)
+            # Step 1: Quality Check
+            quality_report = check_image_quality(img)
 
-        # Generate temporary signed URLs for temporary asset access (15 min TTL)
-        signed_pipeline_url = auth_validator.generate_signed_asset_url(pipeline_filename, effective_tenant, ttl_seconds=900)
-        signed_face_url = auth_validator.generate_signed_asset_url(face_filename, effective_tenant, ttl_seconds=900) if face_filename else None
+            # Step 2: Document Detection & Warp
+            warped_img, warped_ok = detect_and_warp_document(img)
 
-        # Sync OCR Extracted Results to Supabase (storing masked ID and signed asset URL)
-        supabase_sync_res = {"status": "skipped"}
-        if caller_type == "applicant":
-            session_id = (user_info or {}).get("pid") or str(uuid.uuid4())
-            external_ref = (user_info or {}).get("external_ref") if isinstance(user_info, dict) else None
-        else:
-            session_id = str(uuid.uuid4())
-            external_ref = (request.form.get("external_ref") or request.args.get("external_ref") or "").strip() or None
+            stem = os.path.splitext(filename)[0]
 
-        try:
-            from supabase_client import upsert_verification_record
-            
-            sb_payload = {
-                "session_id": session_id,
-                "tenant_id": effective_tenant,
-                "document_type": detected_doc_type,
-                "id_number": masked_id_num,
-                "extracted_name": fields.get("name"),
-                "dob": fields.get("dob"),
-                "ocr_confidence": round(float(avg_confidence) * 100, 2),
-                "overall_status": "OCR_COMPLETED",
-                "extracted_face_url": face_filename,
-            }
-            if external_ref:
-                sb_payload["external_ref"] = external_ref
-            supabase_sync_res = upsert_verification_record(sb_payload, auth_token=auth_token)
-        except Exception as sb_err:
-            print(f"[Supabase Sync Error in run_ocr]: {sb_err}")
-            supabase_sync_res = {"status": "error", "message": str(sb_err)}
+            # Step 3: Face extraction pipeline (same rules as Step 4.1)
+            face_img, face_meta = extract_and_align_face(img, img)  # Use original unwarped image to prevent aspect ratio distortion
+            face_filename = None
+            if face_img is not None:
+                candidate = f"id_face_{stem}.jpg"
+                face_path = os.path.join(UPLOAD_FOLDER, candidate)
+                if _save_jpg(face_path, face_img):
+                    face_filename = candidate
+                    _remember_ocr_face(face_filename)
 
-        sync_status = (supabase_sync_res or {}).get("status")
-        if sync_status not in ("success", "unconfigured"):
+            # Step 4: OCR-safe enhance + dual-pass PaddleOCR (mild vs raw)
+            processed_img, extracted_lines, confidence_scores, avg_confidence, parsed_fields, ocr_pass = best_ocr_pass(
+                warped_img, UPLOAD_FOLDER, stem, hinted_type=hinted_type
+            )
+
+            # Save the pipeline image used for the winning OCR pass
+            pipeline_filename = f"processed_{stem}.jpg"
+            pipeline_path = os.path.join(UPLOAD_FOLDER, pipeline_filename)
+            if not _save_jpg(pipeline_path, processed_img):
+                return JSONResponse({"status": "failed", "error": "Failed to save OCR processed image"}, status_code=500)
+
+            # Retention Policy: Clean up raw full-document upload file after processing
+            try:
+                if os.path.exists(file_path):
+                    os.remove(file_path)
+            except Exception as rm_err:
+                print(f"[Retention Cleanup Notice]: {rm_err}")
+
+            # Mask sensitive identity numbers in responses & database records
+            fields = dict(parsed_fields or {})
+            detected_doc_type = (
+                fields.get("document_type")
+                or ("pan" if fields.get("pan_number")
+                    else ("aadhaar" if fields.get("aadhaar_number")
+                          else ("dl" if fields.get("dl_number")
+                                else ("voter_id" if fields.get("id_number") or fields.get("voter_id")
+                                      else "unknown"))))
+            ).lower()
+            raw_id_num = fields.get("aadhaar_number") or fields.get("pan_number") or fields.get("id_number") or fields.get("dl_number")
+            masked_id_num = auth_validator.mask_identity_number(raw_id_num, detected_doc_type)
+
+            # Generate temporary signed URLs for temporary asset access (15 min TTL)
+            signed_pipeline_url = auth_validator.generate_signed_asset_url(pipeline_filename, effective_tenant, ttl_seconds=900)
+            signed_face_url = auth_validator.generate_signed_asset_url(face_filename, effective_tenant, ttl_seconds=900) if face_filename else None
+
+            # Sync OCR Extracted Results to Supabase (`public.form_submissions` for Admin reviews, `verifications` for standalone/applicant runs)
+            supabase_sync_res = {"status": "skipped"}
+            is_admin_submission_review = bool(submission_session_id) and (
+                caller_type == "authenticated" or (not raw_token and auth_validator.local_fallback_allowed())
+            )
+            if is_admin_submission_review:
+                session_id = submission_session_id
+            elif caller_type == "applicant":
+                session_id = (user_info or {}).get("pid") or str(uuid.uuid4())
+            else:
+                session_id = str(uuid.uuid4())
+            external_ref = (
+                (user_info or {}).get("external_ref") if (caller_type == "applicant" and isinstance(user_info, dict))
+                else (external_ref_form or (request.query_params.get("external_ref") or "").strip() or None)
+            )
+
+            if is_admin_submission_review:
+                ai_patch = {
+                    "ocr_confidence": round(float(avg_confidence) * 100, 2),
+                }
+                if detected_doc_type and detected_doc_type != "unknown":
+                    ai_patch["document_type"] = detected_doc_type
+                supabase_sync_res = _update_form_submission_ai(
+                    submission_session_id,
+                    ai_patch,
+                    auth_token=auth_token,
+                )
+            else:
+                try:
+                    from supabase_client import upsert_verification_record
+
+                    sb_payload = {
+                        "session_id": session_id,
+                        "tenant_id": effective_tenant,
+                        "document_type": detected_doc_type,
+                        "id_number": masked_id_num,
+                        "extracted_name": fields.get("name"),
+                        "dob": fields.get("dob"),
+                        "ocr_confidence": round(float(avg_confidence) * 100, 2),
+                        "overall_status": "OCR_COMPLETED",
+                        "extracted_face_url": face_filename,
+                    }
+                    if external_ref:
+                        sb_payload["external_ref"] = external_ref
+                    supabase_sync_res = upsert_verification_record(sb_payload, auth_token=auth_token)
+                except Exception as sb_err:
+                    print(f"[Supabase Sync Error in run_ocr]: {sb_err}")
+                    supabase_sync_res = {"status": "error", "message": str(sb_err)}
+
+                sync_status = (supabase_sync_res or {}).get("status")
+                if sync_status not in ("success", "unconfigured"):
+                    if caller_type == "applicant" and raw_token:
+                        auth_validator.rollback_applicant_attempt(raw_token)
+                    return JSONResponse({
+                        "status": "error",
+                        "message": "Verification record synchronization failed. Please retry your request."
+                    }, status_code=502)
+
+            # Record step completion in applicant session state only when document detected and fields parsed
             if caller_type == "applicant" and raw_token:
-                auth_validator.rollback_applicant_attempt(raw_token)
-            return jsonify({
-                "status": "error",
-                "message": "Verification record synchronization failed. Please retry your request."
-            }), 502
+                if _is_doc_detected_and_fields_parsed(detected_doc_type, fields, quality_report):
+                    auth_validator.record_applicant_step_completion(raw_token, detected_doc_type.upper())
+                    auth_validator.record_applicant_step_completion(raw_token, "OCR")
+                    if auth_validator.is_workflow_complete(raw_token):
+                        if not auth_validator.revoke_applicant_token(raw_token):
+                            return JSONResponse({"status": "error", "message": "Failed to persist session revocation"}, status_code=503)
 
-        # Record step completion in applicant session state only when document detected and fields parsed
-        if caller_type == "applicant" and raw_token:
-            if _is_doc_detected_and_fields_parsed(detected_doc_type, fields, quality_report):
-                auth_validator.record_applicant_step_completion(raw_token, detected_doc_type.upper())
-                auth_validator.record_applicant_step_completion(raw_token, "OCR")
-                if auth_validator.is_workflow_complete(raw_token):
-                    if not auth_validator.revoke_applicant_token(raw_token):
-                        return jsonify({"status": "error", "message": "Failed to persist session revocation"}), 503
+            # Mask ID in returned response
+            if "aadhaar_number" in fields:
+                fields["aadhaar_number"] = masked_id_num
+            if "pan_number" in fields:
+                fields["pan_number"] = masked_id_num
+            if "id_number" in fields:
+                fields["id_number"] = masked_id_num
 
-        # Mask ID in returned response
-        if "aadhaar_number" in fields:
-            fields["aadhaar_number"] = masked_id_num
-        if "pan_number" in fields:
-            fields["pan_number"] = masked_id_num
-        if "id_number" in fields:
-            fields["id_number"] = masked_id_num
+            return JSONResponse(_json_safe({
+                "status": "success",
+                "session_id": session_id,
+                "quality_check": quality_report,
+                "perspective_corrected": warped_ok,
+                "ocr_pass": ocr_pass,
+                "raw_text": extracted_lines,
+                "ocr_confidence": round(float(avg_confidence) * 100, 2),
+                "parsed_fields": fields,
+                "processed_image_url": signed_pipeline_url,
+                "face_image_url": signed_face_url,
+                "face_source": face_meta.get("source"),
+                "face_debug": face_meta,
+                "supabase_sync": supabase_sync_res,
+            }))
 
-        return jsonify(_json_safe({
-            "status": "success",
-            "session_id": session_id,
-            "quality_check": quality_report,
-            "perspective_corrected": warped_ok,
-            "ocr_pass": ocr_pass,
-            "raw_text": extracted_lines,
-            "ocr_confidence": round(float(avg_confidence) * 100, 2),
-            "parsed_fields": fields,
-            "processed_image_url": signed_pipeline_url,
-            "face_image_url": signed_face_url,
-            "face_source": face_meta.get("source"),
-            "face_debug": face_meta,
-            "supabase_sync": supabase_sync_res,
-        }))
+        except Exception as e:
+            # Cleanup temporary uploaded file on error
+            try:
+                if os.path.exists(file_path):
+                    os.remove(file_path)
+            except Exception:
+                pass
+            return JSONResponse({"status": "failed", "error": "An error occurred during OCR verification"}, status_code=500)
 
-    except Exception as e:
-        # Cleanup temporary uploaded file on error
-        try:
-            if os.path.exists(file_path):
-                os.remove(file_path)
-        except Exception:
-            pass
-        return jsonify({"status": "failed", "error": "An error occurred during OCR verification"}), 500
+    return await run_in_threadpool(_run_ocr_sync)
 
-from werkzeug.utils import secure_filename
+
 import auth_validator
 
-def _extract_caller_auth(req):
+def _extract_caller_auth(req: Request, json_body=None):
     """
     Authenticate request caller via:
     1. Supabase Bearer token (Admin / Superadmin / Reviewer)
@@ -3415,8 +3536,8 @@ def _extract_caller_auth(req):
     # 2. Check signed applicant session token (only reached if no Bearer header was present)
     applicant_token = (
         req.headers.get("X-Applicant-Token")
-        or req.args.get("applicant_token")
-        or (req.json.get("applicant_token") if req.is_json and req.json else None)
+        or req.query_params.get("applicant_token")
+        or (json_body.get("applicant_token") if isinstance(json_body, dict) else None)
     )
     if applicant_token:
         try:
@@ -3429,7 +3550,7 @@ def _extract_caller_auth(req):
 
     # 3. Development / Local Fallback (only when NO token was supplied):
     if auth_validator.local_fallback_allowed():
-        pid = req.args.get("pid") or (req.json.get("pid") if (req.is_json and req.json) else None) or "DEV-PIPELINE"
+        pid = req.query_params.get("pid") or (json_body.get("pid") if isinstance(json_body, dict) else None) or "DEV-PIPELINE"
         dev_payload = {
             "pid": pid,
             "flow": "FORM,AADHAAR,PAN,AADHAAR_FACE,PAN_FACE,LIVE_VERIFY,EYE_TRACKING",
@@ -3441,103 +3562,114 @@ def _extract_caller_auth(req):
 
     return (None, None, None, None, None)
 
-@app.route('/ocr_uploads/<filename>')
-def uploaded_file(filename):
+
+def _serve_upload_file(safe_name: str):
+    file_path = os.path.join(UPLOAD_FOLDER, safe_name)
+    if not os.path.isfile(file_path):
+        return JSONResponse({"status": "error", "message": "File not found"}, status_code=404)
+    return FileResponse(file_path)
+
+
+@app.get('/ocr_uploads/{filename}')
+def uploaded_file(filename: str, request: Request):
     # Sanitize filename against directory traversal
     safe_name = secure_filename(filename)
     if not safe_name or safe_name != filename:
-        return jsonify({"status": "error", "message": "Invalid filename requested"}), 400
+        return JSONResponse({"status": "error", "message": "Invalid filename requested"}, status_code=400)
 
     # Authenticate the caller first (5-tuple from _extract_caller_auth)
     caller_type, user_info, tenant_id, auth_token, auth_error = _extract_caller_auth(request)
 
     # Fail closed on Supabase unavailability
     if auth_error == "service_unavailable":
-        return jsonify({"status": "error", "message": "Authentication service temporarily unavailable"}), 503
+        return JSONResponse({"status": "error", "message": "Authentication service temporarily unavailable"}, status_code=503)
 
     # Check short-lived HMAC signed URL parameters (?expires=...&tid=...&op=...&sig=...)
-    exp_param = request.args.get("expires")
-    sig_param = request.args.get("sig")
-    tid_param = request.args.get("tid")
-    op_param  = request.args.get("op", "read")
+    exp_param = request.query_params.get("expires")
+    sig_param = request.query_params.get("sig")
+    tid_param = request.query_params.get("tid")
+    op_param  = request.query_params.get("op", "read")
 
     # A valid signed URL is REQUIRED for everyone, including logged-in users and superadmins.
     # tid must come from the query string only (no fallback to caller's tenant).
     if not (exp_param and sig_param and tid_param):
         if auth_validator.local_fallback_allowed():
-            return send_from_directory(app.config['UPLOAD_FOLDER'], safe_name)
-        return jsonify({"status": "error", "message": "Unauthorized: valid signed URL required"}), 401
+            return _serve_upload_file(safe_name)
+        return JSONResponse({"status": "error", "message": "Unauthorized: valid signed URL required"}, status_code=401)
 
     if not auth_validator.verify_signed_asset_url(
         safe_name, exp_param, sig_param, tid_param, op_str=op_param
     ):
         if auth_validator.local_fallback_allowed():
-            return send_from_directory(app.config['UPLOAD_FOLDER'], safe_name)
-        return jsonify({"status": "error", "message": "Unauthorized: valid signed URL required"}), 401
+            return _serve_upload_file(safe_name)
+        return JSONResponse({"status": "error", "message": "Unauthorized: valid signed URL required"}, status_code=401)
 
     # Scope check: authenticated (non-superadmin) callers with a tenant must match tid, else 403
     if caller_type and not (user_info or {}).get("is_superadmin"):
         if tenant_id and tid_param != tenant_id:
-            return jsonify({"status": "error", "message": "Signed URL tenant does not match your session"}), 403
+            return JSONResponse({"status": "error", "message": "Signed URL tenant does not match your session"}, status_code=403)
 
-    return send_from_directory(app.config['UPLOAD_FOLDER'], safe_name)
+    return _serve_upload_file(safe_name)
 
-@app.route('/api/v1/supabase/get/<identifier>', methods=['GET'])
-def get_supabase_record_api(identifier):
+
+@app.get('/api/v1/supabase/get/{identifier}')
+def get_supabase_record_api(identifier: str, request: Request):
     """
     Fetch verification record securely.
     Enforces server-side authentication and tenant-level permissions to prevent IDOR attacks.
     """
     caller_type, user_info, tenant_id, auth_token, auth_error = _extract_caller_auth(request)
     if auth_error == "service_unavailable":
-        return jsonify({"status": "error", "message": "Authentication service temporarily unavailable"}), 503
+        return JSONResponse({"status": "error", "message": "Authentication service temporarily unavailable"}, status_code=503)
     if not caller_type:
-        return jsonify({"status": "error", "message": "Authentication required"}), 401
+        return JSONResponse({"status": "error", "message": "Authentication required"}, status_code=401)
 
     is_super = bool(caller_type == "authenticated" and user_info.get("is_superadmin"))
     if not is_super and not tenant_id:
-        return jsonify({"status": "error", "message": "Tenant identification required"}), 403
+        return JSONResponse({"status": "error", "message": "Tenant identification required"}, status_code=403)
 
     try:
         from supabase_client import get_verification_record
         res = get_verification_record(identifier, tenant_id=tenant_id, auth_token=auth_token, all_tenants=is_super)
-        
+
         # IDOR protection: if record exists but belongs to a different tenant, return 403 Forbidden
         if res.get("status") == "success" and res.get("data"):
             rec_tenant = res["data"].get("tenant_id")
             if not is_super and rec_tenant and rec_tenant != tenant_id:
-                return jsonify({"status": "error", "message": "Access denied to cross-tenant record"}), 403
-                
-        return jsonify(_json_safe(res))
-    except Exception as e:
-        return jsonify({"status": "error", "message": "Failed to fetch verification record"}), 500
+                return JSONResponse({"status": "error", "message": "Access denied to cross-tenant record"}, status_code=403)
 
-@app.route('/api/v1/supabase/list', methods=['GET'])
-def get_supabase_list_api():
+        return JSONResponse(_json_safe(res))
+    except Exception as e:
+        return JSONResponse({"status": "error", "message": "Failed to fetch verification record"}, status_code=500)
+
+
+@app.get('/api/v1/supabase/list')
+def get_supabase_list_api(request: Request):
     """
     Fetch verification records list.
     Enforces authentication and scopes results strictly to caller's tenant.
     """
     caller_type, user_info, tenant_id, auth_token, auth_error = _extract_caller_auth(request)
     if auth_error == "service_unavailable":
-        return jsonify({"status": "error", "message": "Authentication service temporarily unavailable", "data": []}), 503
+        return JSONResponse({"status": "error", "message": "Authentication service temporarily unavailable", "data": []}, status_code=503)
     if caller_type != "authenticated":
-        return jsonify({"status": "error", "message": "Authentication required. Public listing is forbidden.", "data": []}), 401
+        return JSONResponse({"status": "error", "message": "Authentication required. Public listing is forbidden.", "data": []}, status_code=401)
 
     is_super = bool(user_info.get("is_superadmin"))
     if not is_super and not tenant_id:
-        return jsonify({"status": "error", "message": "Tenant identification required", "data": []}), 403
+        return JSONResponse({"status": "error", "message": "Tenant identification required", "data": []}, status_code=403)
 
     try:
         from supabase_client import list_verification_records
-        limit = min(int(request.args.get("limit", 50)), 100)
+        limit = min(int(request.query_params.get("limit", 50)), 100)
         res = list_verification_records(limit=limit, tenant_id=tenant_id, auth_token=auth_token, all_tenants=is_super)
-        return jsonify(_json_safe(res))
+        return JSONResponse(_json_safe(res))
     except Exception as e:
-        return jsonify({"status": "error", "message": "Failed to list verification records", "data": []}), 500
+        return JSONResponse({"status": "error", "message": "Failed to list verification records", "data": []}, status_code=500)
 
-@app.route('/api/v1/assets/sign', methods=['GET'])
-def sign_asset_url_api():
+
+@app.get('/api/v1/assets/sign')
+def sign_asset_url_api(request: Request):
     """
     Generate a fresh 15-minute signed URL for an asset.
     SECURITY:
@@ -3548,22 +3680,22 @@ def sign_asset_url_api():
     caller_type, user_info, tenant_id, auth_token, auth_error = _extract_caller_auth(request)
 
     if auth_error == "service_unavailable":
-        return jsonify({"status": "error", "message": "Authentication service temporarily unavailable"}), 503
+        return JSONResponse({"status": "error", "message": "Authentication service temporarily unavailable"}, status_code=503)
 
     if not caller_type or caller_type == "anonymous":
-        return jsonify({"status": "error", "message": "Unauthorized"}), 401
+        return JSONResponse({"status": "error", "message": "Unauthorized"}, status_code=401)
 
-    filename = request.args.get("file", "").strip()
+    filename = request.query_params.get("file", "").strip()
     if not filename:
-        return jsonify({"status": "error", "message": "Missing required 'file' query parameter"}), 400
+        return JSONResponse({"status": "error", "message": "Missing required 'file' query parameter"}, status_code=400)
 
     safe_filename = secure_filename(filename)
     if not safe_filename or safe_filename != filename:
-        return jsonify({"status": "error", "message": "Invalid filename"}), 400
+        return JSONResponse({"status": "error", "message": "Invalid filename"}, status_code=400)
 
     is_super = (user_info or {}).get("is_superadmin", False)
     if not is_super and not tenant_id:
-        return jsonify({"status": "error", "message": "Forbidden: Tenant context required"}), 403
+        return JSONResponse({"status": "error", "message": "Forbidden: Tenant context required"}, status_code=403)
 
     import supabase_client
     try:
@@ -3578,11 +3710,11 @@ def sign_asset_url_api():
 
     record = rec_res.get("data") if isinstance(rec_res, dict) else None
     if not record:
-        return jsonify({"status": "error", "message": "Asset not found"}), 404
+        return JSONResponse({"status": "error", "message": "Asset not found"}, status_code=404)
 
     record_tenant = record.get("tenant_id")
     if not is_super and record_tenant != tenant_id:
-        return jsonify({"status": "error", "message": "Forbidden: Asset belongs to another tenant"}), 403
+        return JSONResponse({"status": "error", "message": "Forbidden: Asset belongs to another tenant"}, status_code=403)
 
     target_tenant = record_tenant or tenant_id
     signed_url = auth_validator.generate_signed_asset_url(
@@ -3592,7 +3724,7 @@ def sign_asset_url_api():
         operation="read"
     )
 
-    return jsonify({
+    return JSONResponse({
         "status": "success",
         "url": signed_url,
         "signed_url": signed_url,
@@ -3601,17 +3733,18 @@ def sign_asset_url_api():
         "expires_in": 900
     })
 
-@app.route('/api/v1/auth/applicant_session', methods=['POST'])
-def create_applicant_session_api():
+@app.post('/api/v1/auth/applicant_session')
+async def create_applicant_session_api(request: Request):
     """
     Create a signed, time-limited applicant session token for unauthenticated link execution.
     SECURITY: Only authenticated tenant admins or superadmins may issue applicant tokens.
     Arbitrary token issuance is a critical authentication bypass and is forbidden.
     """
-    caller_type, user_info, tenant_id, auth_token, auth_error = _extract_caller_auth(request)
+    data = await _read_json_safe(request)
+    caller_type, user_info, tenant_id, auth_token, auth_error = _extract_caller_auth(request, json_body=data)
 
     if auth_error == "service_unavailable":
-        return jsonify({"status": "error", "message": "Authentication service temporarily unavailable"}), 503
+        return JSONResponse({"status": "error", "message": "Authentication service temporarily unavailable"}, status_code=503)
 
     # Reject if caller is not a verified server-side authenticated user.
     # Applicant tokens (X-Applicant-Token) are NOT allowed to issue new applicant tokens.
@@ -3621,40 +3754,40 @@ def create_applicant_session_api():
             tenant_id = "default-tenant-01"
             user_info = {"is_superadmin": True}
         else:
-            return jsonify({
+            return JSONResponse({
                 "status": "error",
                 "message": "Forbidden: only authenticated tenant administrators may issue applicant session tokens."
-            }), 403
+            }, status_code=403)
 
     # Tenant admins can only issue tokens for their own tenant.
     # Superadmins may specify any tenant.
     is_super = (user_info or {}).get("is_superadmin", False)
-    data = request.json or {}
+    data = data or {}
     requested_tenant = data.get("tenant_id") or tenant_id
     if not is_super and requested_tenant and requested_tenant != tenant_id:
-        return jsonify({
+        return JSONResponse({
             "status": "error",
             "message": "Forbidden: tenant admins may only issue tokens for their own tenant."
-        }), 403
+        }, status_code=403)
 
     effective_tenant = requested_tenant or tenant_id
     if not effective_tenant:
         if auth_validator.local_fallback_allowed():
             effective_tenant = "default-tenant-01"
         else:
-            return jsonify({
+            return JSONResponse({
                 "status": "error",
                 "message": "Tenant identification required to issue applicant session tokens."
-            }), 403
+            }, status_code=403)
     pid = str(uuid.uuid4())
     flow = data.get("flow") or "PAN_FACE"
     ttl = min(int(data.get("ttl_seconds", 7200)), 86400)  # max 24h
     external_ref = (data.get("external_ref") or "").strip() or None
     if external_ref and len(external_ref) > 255:
-        return jsonify({
+        return JSONResponse({
             "status": "error",
             "message": "external_ref exceeds maximum allowed length of 255 characters"
-        }), 400
+        }, status_code=400)
 
     token = auth_validator.create_applicant_token(pid, flow, effective_tenant, ttl_seconds=ttl, external_ref=external_ref)
     resp_payload = {
@@ -3667,35 +3800,37 @@ def create_applicant_session_api():
     }
     if external_ref:
         resp_payload["external_ref"] = external_ref
-    return jsonify(resp_payload)
+    return JSONResponse(resp_payload)
 
-@app.route('/api/v1/auth/applicant_session/revoke', methods=['POST'])
-def revoke_applicant_session_api():
+
+@app.post('/api/v1/auth/applicant_session/revoke')
+async def revoke_applicant_session_api(request: Request):
     """
     Revoke an active applicant session token.
     SECURITY:
     - Only authenticated tenant admins (for their own tenant) or superadmins may revoke tokens.
     - If revocation persistence fails (returns False), returns 503.
     """
-    caller_type, user_info, tenant_id, auth_token, auth_error = _extract_caller_auth(request)
+    data = await _read_json_safe(request)
+    caller_type, user_info, tenant_id, auth_token, auth_error = _extract_caller_auth(request, json_body=data)
 
     if auth_error == "service_unavailable":
-        return jsonify({"status": "error", "message": "Authentication service temporarily unavailable"}), 503
+        return JSONResponse({"status": "error", "message": "Authentication service temporarily unavailable"}, status_code=503)
 
     if not caller_type or caller_type == "anonymous":
-        return jsonify({"status": "error", "message": "Authentication required"}), 401
+        return JSONResponse({"status": "error", "message": "Authentication required"}, status_code=401)
 
     if caller_type != "authenticated":
-        return jsonify({"status": "error", "message": "Forbidden: Administrator authentication required"}), 403
+        return JSONResponse({"status": "error", "message": "Forbidden: Administrator authentication required"}, status_code=403)
 
     is_super = (user_info or {}).get("is_superadmin", False)
     if not is_super and not tenant_id:
-        return jsonify({"status": "error", "message": "Forbidden: Tenant context required"}), 403
+        return JSONResponse({"status": "error", "message": "Forbidden: Tenant context required"}, status_code=403)
 
-    data = request.json or {}
+    data = data or {}
     token_to_revoke = (data.get("token") or data.get("applicant_token") or "").strip()
     if not token_to_revoke:
-        return jsonify({"status": "error", "message": "Missing required 'token' parameter"}), 400
+        return JSONResponse({"status": "error", "message": "Missing required 'token' parameter"}, status_code=400)
 
     token_tenant = None
     try:
@@ -3705,48 +3840,322 @@ def revoke_applicant_session_api():
             payload_raw = json.loads(base64.urlsafe_b64decode((parts[0] + pad).encode("utf-8")).decode("utf-8"))
             token_tenant = payload_raw.get("tenant_id")
     except Exception:
-        return jsonify({"status": "error", "message": "Invalid token format"}), 400
+        return JSONResponse({"status": "error", "message": "Invalid token format"}, status_code=400)
 
     if not is_super and token_tenant != tenant_id:
-        return jsonify({
+        return JSONResponse({
             "status": "error",
             "message": "Forbidden: Tenant admins may only revoke tokens for their own tenant."
-        }), 403
+        }, status_code=403)
 
     success = auth_validator.revoke_applicant_token(token_to_revoke)
     if not success:
-        return jsonify({"status": "error", "message": "Failed to persist token revocation"}), 503
+        return JSONResponse({"status": "error", "message": "Failed to persist token revocation"}, status_code=503)
 
-    return jsonify({
+    return JSONResponse({
         "status": "success",
         "message": "Applicant session token revoked successfully"
-    }), 200
+    }, status_code=200)
+
 
 from retention import cleanup_expired_assets
 
-@app.route('/api/v1/admin/purge_expired_assets', methods=['POST'])
-def purge_expired_assets_api():
+
+@app.post('/api/v1/admin/purge_expired_assets')
+async def purge_expired_assets_api(request: Request):
     """
     Protected Administrative endpoint to trigger data retention cleanup.
     Requires authenticated Superadmin.
     """
-    caller_type, user_info, tenant_id, auth_token, auth_error = _extract_caller_auth(request)
+    data = await _read_json_safe(request)
+    caller_type, user_info, tenant_id, auth_token, auth_error = _extract_caller_auth(request, json_body=data)
     if auth_error == "service_unavailable":
-        return jsonify({"status": "error", "message": "Authentication service temporarily unavailable"}), 503
+        return JSONResponse({"status": "error", "message": "Authentication service temporarily unavailable"}, status_code=503)
     if caller_type != "authenticated" or not user_info.get("is_superadmin"):
-        return jsonify({"status": "error", "message": "Superadmin authentication required"}), 403
+        return JSONResponse({"status": "error", "message": "Superadmin authentication required"}, status_code=403)
 
-    retention_hours = int(request.args.get("retention_hours") or (request.json.get("retention_hours") if request.is_json and request.json else 24))
+    retention_hours = int(
+        request.query_params.get("retention_hours")
+        or (data.get("retention_hours") if isinstance(data, dict) else 24)
+    )
     count = cleanup_expired_assets(retention_hours=retention_hours)
-    return jsonify({
+    return JSONResponse({
         "status": "success",
         "purged_files": count,
         "retention_hours": retention_hours
     })
 
+
+# ------------------------------------------------------------------------------
+# Dynamic Pipeline Builder & Applicant Form Endpoints
+# ------------------------------------------------------------------------------
+PIPELINE_CACHE = {}
+
+
+@app.get('/api/v1/pipeline/{pid}')
+def get_pipeline_config_api(pid: str):
+    """
+    Fetch pipeline configuration by ID (e.g. FLOW-AADHAAR, FLOW-PAN, or custom FLOW-xxxx).
+    Provides same-origin access for applicant runner without CSP restrictions.
+    """
+    clean_pid = str(pid).strip()
+    if clean_pid in PIPELINE_CACHE:
+        return JSONResponse({"status": "success", "pipeline": PIPELINE_CACHE[clean_pid]})
+
+    # Check prebuilt default pipelines
+    if clean_pid == "FLOW-AADHAAR":
+        pipe_data = {
+            "pid": "FLOW-AADHAAR",
+            "name": "Aadhaar & Face Verification",
+            "title": "Aadhaar & Face Verification",
+            "description": "Please enter your personal details and verify your Aadhaar card and live selfie.",
+            "flowParams": "FORM,AADHAAR_FACE",
+            "flowBlocks": [
+                {"id": "q-name", "kind": "question", "type": "short_answer", "title": "Full Legal Name", "required": True},
+                {"id": "q-email", "kind": "question", "type": "short_answer", "title": "Work Email Address", "required": True},
+                {"id": "q-dob", "kind": "question", "type": "date", "title": "Date of Birth", "required": True},
+                {"id": "m-aadhaar", "kind": "module", "moduleType": "aadhaar_face", "title": "Aadhaar & Face Verification"}
+            ]
+        }
+        return JSONResponse({"status": "success", "pipeline": pipe_data})
+    elif clean_pid == "FLOW-PAN":
+        pipe_data = {
+            "pid": "FLOW-PAN",
+            "name": "PAN & Face Verification",
+            "title": "PAN & Face Verification",
+            "description": "Please enter your personal details and verify your PAN card and live selfie.",
+            "flowParams": "FORM,PAN_FACE",
+            "flowBlocks": [
+                {"id": "q-name", "kind": "question", "type": "short_answer", "title": "Full Legal Name", "required": True},
+                {"id": "q-email", "kind": "question", "type": "short_answer", "title": "Work Email Address", "required": True},
+                {"id": "q-dob", "kind": "question", "type": "date", "title": "Date of Birth", "required": True},
+                {"id": "m-pan", "kind": "module", "moduleType": "pan_face", "title": "PAN & Face Verification"}
+            ]
+        }
+        return JSONResponse({"status": "success", "pipeline": pipe_data})
+
+    # Fetch from Supabase (check normalized `public.forms` table first, then legacy `verifications`)
+    try:
+        from supabase_client import is_configured, SUPABASE_URL, SUPABASE_TABLE, _get_headers
+        if is_configured():
+            import urllib.request, urllib.parse
+            # 1. Normalized `forms` table
+            forms_url = f"{SUPABASE_URL}/rest/v1/forms?pid=eq.{urllib.parse.quote(clean_pid)}&select=*&limit=1"
+            req_forms = urllib.request.Request(forms_url, headers=_get_headers(), method="GET")
+            try:
+                with urllib.request.urlopen(req_forms, timeout=5) as response:
+                    if response.status == 200:
+                        f_rows = json.loads(response.read().decode('utf-8'))
+                        if f_rows:
+                            r = f_rows[0]
+                            pipe_obj = {
+                                "id": r.get("id"),
+                                "pid": r.get("pid") or clean_pid,
+                                "name": r.get("title") or "Untitled form",
+                                "title": r.get("title") or "Untitled form",
+                                "description": r.get("description") or "",
+                                "flowParams": r.get("flow_params") or "FORM,AADHAAR_FACE",
+                                "fields": r.get("fields") or [],
+                                "flowBlocks": r.get("flow_blocks") or [],
+                                "pages": r.get("pages") or [],
+                                "modules": r.get("modules") or [],
+                                "link": r.get("share_link") or "",
+                                "status": r.get("status") or "draft",
+                                "themeColor": r.get("theme_color") or "#008080",
+                            }
+                            PIPELINE_CACHE[clean_pid] = pipe_obj
+                            return JSONResponse({"status": "success", "pipeline": pipe_obj})
+            except Exception as fe:
+                logger.warning(f"Failed to query Supabase forms for {clean_pid}: {fe}")
+
+            # 2. Legacy `verifications` fallback
+            url = f"{SUPABASE_URL}/rest/v1/{SUPABASE_TABLE}?session_id=eq.pipeline_{urllib.parse.quote(clean_pid)}&select=*&limit=1"
+            req = urllib.request.Request(url, headers=_get_headers(), method="GET")
+            with urllib.request.urlopen(req, timeout=5) as response:
+                if response.status == 200:
+                    rows = json.loads(response.read().decode('utf-8'))
+                    if rows and rows[0].get("metadata"):
+                        meta = rows[0]["metadata"]
+                        PIPELINE_CACHE[clean_pid] = meta
+                        return JSONResponse({"status": "success", "pipeline": meta})
+    except Exception as e:
+        logger.warning(f"Failed to query Supabase for pipeline {clean_pid}: {e}")
+
+    return JSONResponse({"status": "error", "message": "Pipeline not found"}, status_code=404)
+
+
+@app.post('/api/v1/pipeline/{pid}')
+async def save_pipeline_config_api(pid: str, request: Request):
+    """Save/cache pipeline configuration from admin builder."""
+    clean_pid = str(pid).strip()
+    data = await _read_json_safe(request) or {}
+    if not data:
+        return JSONResponse({"status": "error", "message": "Missing pipeline JSON"}, status_code=400)
+
+    PIPELINE_CACHE[clean_pid] = data
+    return JSONResponse({"status": "success", "message": "Pipeline cached successfully", "pid": clean_pid})
+
+
+@app.delete('/api/v1/pipeline/{pid}')
+def delete_pipeline_config_api(pid: str):
+    """Remove pipeline configuration from cache."""
+    clean_pid = str(pid).strip()
+    PIPELINE_CACHE.pop(clean_pid, None)
+    return JSONResponse({"status": "success", "message": "Pipeline removed from cache", "pid": clean_pid})
+
+
+@app.post('/api/v1/verifications/submit')
+async def submit_verification_api(request: Request):
+    """
+    Applicant submission endpoint. Saves answers (including DOB, Email, Name, custom questions)
+    into `public.form_submissions` linked by `form_id`, with legacy fallback to `verifications`.
+    """
+    data = await _read_json_safe(request) or {}
+    if not data:
+        return JSONResponse({"status": "error", "message": "Missing submission payload"}, status_code=400)
+
+    session_id = data.get("session_id") or f"emp_sub_{uuid.uuid4().hex[:8]}"
+    doc_type = data.get("document_type") or None
+    meta = data.get("metadata") or {}
+    raw_answers = data.get("answers") or meta.get("answers") or {}
+    answers = raw_answers if isinstance(raw_answers, dict) else {}
+    pid = data.get("pid") or meta.get("pid") or meta.get("pipelineId") or ""
+    if not pid and session_id.startswith("emp_") and len(session_id.split("_")) >= 2:
+        pid = session_id.split("_")[1]
+
+    def _pick_answer(match_fn):
+        for k, v in answers.items():
+            if str(k).startswith("__") or not isinstance(v, str) or not v.strip():
+                continue
+            if match_fn(str(k).lower()):
+                return v.strip()
+        return None
+
+    applicant_email = (
+        data.get("applicant_email")
+        or meta.get("applicant_email")
+        or answers.get("Work Email Address")
+        or answers.get("Email")
+        or answers.get("Email Address")
+        or _pick_answer(lambda kl: "email" in kl)
+    )
+    applicant_name = (
+        data.get("extracted_name")
+        or data.get("applicant_name")
+        or answers.get("Full Legal Name")
+        or answers.get("Full Name")
+        or answers.get("Name")
+        or _pick_answer(lambda kl: kl == "name" or "full name" in kl or "legal name" in kl or "candidate name" in kl or "applicant name" in kl or ("name" in kl and "company" not in kl and "file" not in kl))
+        or applicant_email
+        or f"Applicant {pid or session_id}"
+    )
+    dob = (
+        data.get("dob")
+        or meta.get("dob")
+        or answers.get("Date of Birth")
+        or answers.get("DOB")
+        or answers.get("dob")
+        or answers.get("Dat of Birth")
+        or answers.get("Birth Date")
+        or _pick_answer(lambda kl: kl == "dob" or "birth" in kl)
+    )
+    overall_status = data.get("overall_status") or "PENDING"
+    if overall_status not in ("PENDING", "PROCESSING", "APPROVED", "REJECTED", "MANUAL_REVIEW", "FAILED"):
+        overall_status = "PENDING"
+
+    raw_face_match = data.get("face_match_verified")
+    face_match_val = bool(raw_face_match) if isinstance(raw_face_match, bool) else None
+    raw_liveness = data.get("liveness_verified")
+    liveness_val = bool(raw_liveness) if isinstance(raw_liveness, bool) else None
+    raw_ocr_conf = data.get("ocr_confidence")
+    ocr_conf_val = float(raw_ocr_conf) if isinstance(raw_ocr_conf, (int, float)) else None
+    extracted_face_val = data.get("extracted_face_url") or None
+    live_holder_face_val = data.get("live_holder_face_url") or None
+
+    try:
+        from supabase_client import is_configured, SUPABASE_URL, SUPABASE_TABLE, _get_headers
+        import urllib.request, urllib.parse
+        if not is_configured():
+            return JSONResponse({"status": "success", "session_id": session_id, "supabase": {"status": "unconfigured"}})
+
+        # 1. Resolve `form_id` from `public.forms` and insert into `public.form_submissions`
+        form_id = data.get("form_id")
+        if not form_id and pid:
+            try:
+                f_url = f"{SUPABASE_URL}/rest/v1/forms?pid=eq.{urllib.parse.quote(str(pid))}&select=id&limit=1"
+                f_req = urllib.request.Request(f_url, headers=_get_headers(), method="GET")
+                with urllib.request.urlopen(f_req, timeout=5) as f_resp:
+                    f_rows = json.loads(f_resp.read().decode("utf-8"))
+                    if f_rows:
+                        form_id = f_rows[0].get("id")
+            except Exception as fe:
+                logger.warning(f"Form lookup warning for pid={pid}: {fe}")
+
+        if form_id:
+            sub_payload = {
+                "form_id": form_id,
+                "pid": str(pid),
+                "session_id": session_id,
+                "applicant_name": applicant_name,
+                "applicant_email": applicant_email,
+                "dob": dob,
+                "answers": answers,
+                "document_type": doc_type,
+                "overall_status": overall_status,
+                "ocr_confidence": ocr_conf_val,
+                "face_match_verified": face_match_val,
+                "liveness_verified": liveness_val,
+                "extracted_face_url": extracted_face_val,
+                "live_holder_face_url": live_holder_face_val,
+            }
+            sub_headers = _get_headers()
+            sub_headers["Prefer"] = "return=minimal"
+            sub_url = f"{SUPABASE_URL}/rest/v1/form_submissions"
+            req_sub = urllib.request.Request(sub_url, data=json.dumps(sub_payload).encode("utf-8"), headers=sub_headers, method="POST")
+            with urllib.request.urlopen(req_sub, timeout=8) as sub_resp:
+                return JSONResponse({
+                    "status": "success",
+                    "session_id": session_id,
+                    "table": "form_submissions",
+                    "form_id": form_id,
+                    "http_status": sub_resp.status
+                })
+
+        # 2. Fallback to legacy `verifications` if no parent row exists in `forms`
+        payload = {
+            "session_id": session_id,
+            "document_type": doc_type,
+            "extracted_name": applicant_name,
+            "dob": dob,
+            "overall_status": overall_status if overall_status in ("PENDING", "OCR_COMPLETED", "SUCCESS", "MANUAL_REVIEW", "FAILED", "REJECTED") else "MANUAL_REVIEW",
+            "face_match_verified": bool(data.get("face_match_verified", False)),
+            "extracted_face_url": data.get("extracted_face_url"),
+            "live_holder_face_url": data.get("live_holder_face_url"),
+            "metadata": meta
+        }
+        raw_tenant = data.get("tenant_id")
+        if raw_tenant:
+            try:
+                uuid.UUID(str(raw_tenant))
+                payload["tenant_id"] = str(raw_tenant)
+            except Exception:
+                pass
+
+        url = f"{SUPABASE_URL}/rest/v1/{SUPABASE_TABLE}"
+        headers = _get_headers()
+        headers["Prefer"] = "return=minimal"
+        req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=8) as response:
+            return JSONResponse({"status": "success", "session_id": session_id, "table": SUPABASE_TABLE, "http_status": response.status})
+    except Exception as e:
+        logger.error(f"Failed to submit verification: {e}")
+        return JSONResponse({"status": "error", "message": str(e)}, status_code=500)
+
+
 if __name__ == '__main__':
     port = int(os.getenv("PORT", "5001"))
-    print(f"* Starting Verifyyy AI OCR Engine on http://127.0.0.1:{port}...")
+    print(f"* Starting Verifyyy AI OCR Engine (FastAPI) on http://127.0.0.1:{port}...")
     if os.getenv("OCR_STANDALONE", "1").strip() in ("1", "true", "yes"):
-        app.run(host='0.0.0.0', port=port, debug=False, threaded=True)
+        import uvicorn
+        uvicorn.run(app, host='0.0.0.0', port=port)
 

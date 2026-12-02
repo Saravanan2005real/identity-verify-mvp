@@ -1,5 +1,6 @@
-flask
-flask-cors
+fastapi
+uvicorn[standard]
+python-multipart
 opencv-contrib-python==4.10.0.84
 paddleocr==2.8.1
 pillow

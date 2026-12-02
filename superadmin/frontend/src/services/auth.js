@@ -2,18 +2,28 @@ import { supabase } from '../../lib/supabase';
 
 /**
  * Send passwordless verification link (magic link) to the specified @zudoc.co email.
- * Includes emailRedirectTo pointing to the superadmin portal origin so clicking the link
- * in email automatically returns to and authenticates the superadmin session.
+ * Includes emailRedirectTo pointing to the superadmin portal origin with ?flow=register_password
+ * so clicking the link in email automatically returns to and opens the Create Password step.
  * 
  * @param {string} email
+ * @param {string} flow
  */
-export async function sendVerificationLink(email) {
+export async function sendVerificationLink(email, flow = 'register_password') {
   const cleanEmail = email.trim().toLowerCase();
   
-  const redirectTo =
+  const origin =
     typeof window !== 'undefined' && window.location && window.location.origin
       ? window.location.origin
       : (process.env.EXPO_PUBLIC_SUPERADMIN_PORTAL_URL || 'http://localhost:8081');
+
+  const redirectTo = `${origin.replace(/\/+$/, '')}/?flow=${flow}`;
+
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem('verifyyy_pending_register_email', cleanEmail);
+      window.localStorage.setItem('verifyyy_pending_register_flow', flow);
+    }
+  } catch (_) {}
 
   const { data, error } = await supabase.auth.signInWithOtp({
     email: cleanEmail,
@@ -66,6 +76,24 @@ export async function verifyOtp(email, token) {
   }
 
   return data;
+}
+
+export async function verifyTokenHash(tokenHash, type = 'magiclink') {
+  const typesToTry = [type, 'email', 'magiclink', 'signup'].filter(
+    (v, i, arr) => v && arr.indexOf(v) === i
+  );
+  let lastError = null;
+  for (const t of typesToTry) {
+    const { data, error } = await supabase.auth.verifyOtp({
+      token_hash: tokenHash,
+      type: t,
+    });
+    if (!error && data?.session) {
+      return data;
+    }
+    lastError = error;
+  }
+  throw lastError || new Error('Invalid or expired verification link.');
 }
 
 /**
@@ -152,9 +180,17 @@ export async function verifyPasswordResetOtp(email, token) {
 export async function updatePassword(newPassword) {
   const { data, error } = await supabase.auth.updateUser({
     password: newPassword,
+    data: { password_set: true },
   });
 
   if (error) throw error;
+
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.removeItem('verifyyy_pending_register_flow');
+      window.localStorage.removeItem('verifyyy_pending_register_email');
+    }
+  } catch (_) {}
 
   return data;
 }

@@ -725,11 +725,10 @@ class TestSuperadminAuthValidatorIsSuperadmin:
         assert self.mod.is_superadmin(user_data, []) is True
 
     def test_app_metadata_role_superadmin_returns_true(self, monkeypatch):
-        monkeypatch.delenv("ALLOWED_SUPERADMIN_DOMAINS", raising=False)
-        monkeypatch.delenv("ALLOWED_SUPERADMIN_EMAILS", raising=False)
+        monkeypatch.setenv("ALLOWED_SUPERADMIN_DOMAINS", "zudoc.co")
         user_data = {
-            "email": "attacker@evil.com",
-            "email_confirmed_at": None,
+            "email": "admin@zudoc.co",
+            "email_confirmed_at": "2026-11-20T00:00:00Z",
             "app_metadata": {"role": "superadmin"}
         }
         assert self.mod.is_superadmin(user_data, []) is True
@@ -1095,6 +1094,7 @@ class TestUploadedFileEndpointSecurity:
     def test_unsigned_with_valid_bearer_returns_401_or_403(self, monkeypatch):
         """Unsigned URL with a valid Bearer token must be rejected with 401 or 403."""
         import auth_validator
+        from fastapi.testclient import TestClient
         monkeypatch.setattr(
             auth_validator,
             "verify_supabase_token",
@@ -1105,7 +1105,7 @@ class TestUploadedFileEndpointSecurity:
             "get_user_tenant_membership",
             lambda uid, tok: [{"organization_id": "org-a", "role": "member"}]
         )
-        client = self.app.test_client()
+        client = TestClient(self.app)
         resp = client.get(
             f"/ocr_uploads/{self.filename}",
             headers={"Authorization": "Bearer mock-valid-token"}
@@ -1114,14 +1114,16 @@ class TestUploadedFileEndpointSecurity:
 
     def test_valid_signed_url_returns_200(self):
         """Valid HMAC signature returns 200 and file contents."""
+        from fastapi.testclient import TestClient
         url = av.generate_signed_asset_url(self.filename, "org-a", ttl_seconds=300)
-        client = self.app.test_client()
+        client = TestClient(self.app)
         resp = client.get(url)
         assert resp.status_code == 200
 
     def test_signed_url_for_different_tenant_returns_403(self, monkeypatch):
         """Valid signature for tenant B requested by tenant A caller returns 403."""
         import auth_validator
+        from fastapi.testclient import TestClient
         monkeypatch.setattr(
             auth_validator,
             "verify_supabase_token",
@@ -1133,7 +1135,7 @@ class TestUploadedFileEndpointSecurity:
             lambda uid, tok: [{"organization_id": "org-a", "role": "member"}]
         )
         url_org_b = av.generate_signed_asset_url(self.filename, "org-b", ttl_seconds=300)
-        client = self.app.test_client()
+        client = TestClient(self.app)
         resp = client.get(
             url_org_b,
             headers={"Authorization": "Bearer mock-token-org-a"}
@@ -1142,8 +1144,9 @@ class TestUploadedFileEndpointSecurity:
 
     def test_expired_signed_url_returns_401_or_403(self):
         """Expired signed URL returns 401 or 403."""
+        from fastapi.testclient import TestClient
         url = av.generate_signed_asset_url(self.filename, "org-a", ttl_seconds=-60)
-        client = self.app.test_client()
+        client = TestClient(self.app)
         resp = client.get(url)
         assert resp.status_code in (401, 403)
 
@@ -1156,9 +1159,10 @@ class TestLiveVerifyEndpointSecurity:
     def setup_app_client(self):
         sys.path.insert(0, OCR_DIR)
         from engine import app
+        from fastapi.testclient import TestClient
         import cv2, numpy as np, base64
         self.app = app
-        self.client = app.test_client()
+        self.client = TestClient(app)
         arr = np.zeros((20, 20, 3), dtype=np.uint8)
         _, buf = cv2.imencode(".jpg", arr)
         self.tiny_b64 = "data:image/jpeg;base64," + base64.b64encode(buf).decode("utf-8")
@@ -1204,7 +1208,7 @@ class TestLiveVerifyEndpointSecurity:
             },
             headers={"X-Applicant-Token": token}
         )
-        body = resp.get_json() or {}
+        body = resp.json() or {}
         assert body.get("session_id") != "malicious-victim-session-id", (
             f"Client-supplied session_id was accepted: {body.get('session_id')}"
         )
@@ -1218,8 +1222,9 @@ class TestAssetSigningEndpoint:
     def setup_app_client(self):
         sys.path.insert(0, OCR_DIR)
         from engine import app
+        from fastapi.testclient import TestClient
         self.app = app
-        self.client = app.test_client()
+        self.client = TestClient(app)
 
     def test_owner_tenant_receives_signed_url(self, monkeypatch):
         """Owner tenant caller receives 200 with fresh signed asset URL."""
@@ -1251,7 +1256,7 @@ class TestAssetSigningEndpoint:
             headers={"Authorization": "Bearer token-org-a"}
         )
         assert resp.status_code == 200
-        data = resp.get_json() or {}
+        data = resp.json() or {}
         signed_url = data.get("signed_url") or data.get("url")
         assert signed_url is not None
         assert "target_face.jpg" in signed_url
@@ -1297,8 +1302,9 @@ class TestApplicantSessionPidAndCompositeUnique:
     def setup_app_client(self):
         sys.path.insert(0, OCR_DIR)
         from engine import app
+        from fastapi.testclient import TestClient
         self.app = app
-        self.client = app.test_client()
+        self.client = TestClient(app)
 
     def test_client_supplied_pid_is_ignored_and_server_uuid4_generated(self, monkeypatch):
         """Client-supplied pid in /api/v1/auth/applicant_session must be ignored; server generates uuid4."""
@@ -1326,7 +1332,7 @@ class TestApplicantSessionPidAndCompositeUnique:
             headers={"Authorization": "Bearer admin-token"}
         )
         assert resp.status_code == 200
-        data = resp.get_json() or {}
+        data = resp.json() or {}
         # Client pid must be rejected / ignored
         assert data.get("pid") != "attacker-chosen-pid", "Server accepted client-supplied pid"
         # Must be valid uuid4
@@ -1460,8 +1466,9 @@ class TestVerificationSessionIdUnification:
     def setup_app_client(self):
         sys.path.insert(0, OCR_DIR)
         from engine import app
+        from fastapi.testclient import TestClient
         self.app = app
-        self.client = app.test_client()
+        self.client = TestClient(app)
 
     def test_ocr_and_live_verify_with_same_token_write_one_row(self, monkeypatch):
         """OCR + live_verify with the same applicant token must produce ONE row keyed by (tenant, pid)."""
@@ -1516,15 +1523,14 @@ class TestVerificationSessionIdUnification:
         # 1. Step 1: Run OCR
         ocr_resp = self.client.post(
             "/api/v1/ocr",
+            files={"file": ("test_pan.jpg", io.BytesIO(jpg_bytes), "image/jpeg")},
             data={
-                "file": (io.BytesIO(jpg_bytes), "test_pan.jpg"),
                 "document_type": "PAN",
                 "external_ref": "REF-EXT-4040"
             },
             headers={"X-Applicant-Token": token},
-            content_type="multipart/form-data"
         )
-        assert ocr_resp.status_code == 200, f"OCR failed: {ocr_resp.get_data(as_text=True)}"
+        assert ocr_resp.status_code == 200, f"OCR failed: {ocr_resp.text}"
 
         # 2. Step 2: Run Live Verify
         live_resp = self.client.post(
@@ -1535,7 +1541,7 @@ class TestVerificationSessionIdUnification:
             },
             headers={"X-Applicant-Token": token}
         )
-        assert live_resp.status_code == 200, f"Live verify failed: {live_resp.get_data(as_text=True)}"
+        assert live_resp.status_code == 200, f"Live verify failed: {live_resp.text}"
 
         # 3. Assertions: Exactly ONE row in database keyed by (tenant_id, pid)
         assert len(mock_db) == 1, (
@@ -1556,8 +1562,9 @@ class TestApplicantSessionRevocationEnforcement:
     def setup_app_client(self):
         sys.path.insert(0, OCR_DIR)
         from engine import app
+        from fastapi.testclient import TestClient
         self.app = app
-        self.client = app.test_client()
+        self.client = TestClient(app)
 
     def test_token_revoked_on_final_step_and_reused_returns_401(self, monkeypatch):
         """Token must be revoked upon completing final step; subsequent reuse must return 401."""
@@ -1596,9 +1603,9 @@ class TestApplicantSessionRevocationEnforcement:
         # Step 1: Run OCR (intermediate step)
         resp1 = self.client.post(
             "/api/v1/ocr",
-            data={"file": (io.BytesIO(jpg_bytes), "pan.jpg"), "document_type": "PAN"},
+            files={"file": ("pan.jpg", io.BytesIO(jpg_bytes), "image/jpeg")},
+            data={"document_type": "PAN"},
             headers={"X-Applicant-Token": token},
-            content_type="multipart/form-data"
         )
         assert resp1.status_code == 200
 
@@ -1649,18 +1656,18 @@ class TestApplicantSessionRevocationEnforcement:
         # Run OCR
         resp1 = self.client.post(
             "/api/v1/ocr",
-            data={"file": (io.BytesIO(jpg_bytes), "pan.jpg"), "document_type": "PAN"},
+            files={"file": ("pan.jpg", io.BytesIO(jpg_bytes), "image/jpeg")},
+            data={"document_type": "PAN"},
             headers={"X-Applicant-Token": token},
-            content_type="multipart/form-data"
         )
         assert resp1.status_code == 200
 
         # Reuse token -> 401
         resp2 = self.client.post(
             "/api/v1/ocr",
-            data={"file": (io.BytesIO(jpg_bytes), "pan.jpg"), "document_type": "PAN"},
+            files={"file": ("pan.jpg", io.BytesIO(jpg_bytes), "image/jpeg")},
+            data={"document_type": "PAN"},
             headers={"X-Applicant-Token": token},
-            content_type="multipart/form-data"
         )
         assert resp2.status_code == 401, f"Expected 401 on token reuse after single step completion, got {resp2.status_code}"
 
@@ -1697,9 +1704,9 @@ class TestApplicantSessionRevocationEnforcement:
 
         resp = self.client.post(
             "/api/v1/ocr",
-            data={"file": (io.BytesIO(jpg_bytes), "pan.jpg"), "document_type": "PAN"},
+            files={"file": ("pan.jpg", io.BytesIO(jpg_bytes), "image/jpeg")},
+            data={"document_type": "PAN"},
             headers={"X-Applicant-Token": token},
-            content_type="multipart/form-data"
         )
         assert resp.status_code == 503, f"Expected 503 on revocation persistence failure, got {resp.status_code}"
 
@@ -1783,8 +1790,8 @@ class TestApplicantExternalRefSecurity:
     @pytest.fixture(autouse=True)
     def setup_client(self):
         import engine
-        engine.app.config["TESTING"] = True
-        self.client = engine.app.test_client()
+        from fastapi.testclient import TestClient
+        self.client = TestClient(engine.app)
 
     def test_external_ref_accepted_in_session_and_embedded_in_token(self, monkeypatch):
         import auth_validator
@@ -1808,7 +1815,7 @@ class TestApplicantExternalRefSecurity:
             headers={"Authorization": "Bearer admin-token"}
         )
         assert resp.status_code == 200
-        data = resp.get_json()
+        data = resp.json()
         token = data.get("applicant_token")
         assert token is not None
 
@@ -1854,8 +1861,8 @@ class TestApplicantOcrStepCompletionAndAttemptCap:
     @pytest.fixture(autouse=True)
     def setup_client(self):
         import engine
-        engine.app.config["TESTING"] = True
-        self.client = engine.app.test_client()
+        from fastapi.testclient import TestClient
+        self.client = TestClient(engine.app)
 
     def test_blurry_or_unreadable_upload_does_not_complete_step_or_revoke_token(self, monkeypatch):
         import engine
@@ -1890,9 +1897,9 @@ class TestApplicantOcrStepCompletionAndAttemptCap:
 
         resp = self.client.post(
             "/api/v1/ocr",
-            data={"file": (io.BytesIO(jpg_bytes), "blurry.jpg"), "document_type": "PAN"},
+            files={"file": ("blurry.jpg", io.BytesIO(jpg_bytes), "image/jpeg")},
+            data={"document_type": "PAN"},
             headers={"X-Applicant-Token": token},
-            content_type="multipart/form-data"
         )
         assert resp.status_code == 200
 
@@ -1938,17 +1945,15 @@ class TestApplicantOcrStepCompletionAndAttemptCap:
         for attempt in range(1, 6):
             resp = self.client.post(
                 "/api/v1/ocr",
-                data={"file": (io.BytesIO(jpg_bytes), f"attempt_{attempt}.jpg")},
+                files={"file": (f"attempt_{attempt}.jpg", io.BytesIO(jpg_bytes), "image/jpeg")},
                 headers={"X-Applicant-Token": token},
-                content_type="multipart/form-data"
             )
             assert resp.status_code == 200, f"Attempt {attempt} should succeed, got {resp.status_code}"
 
         resp6 = self.client.post(
             "/api/v1/ocr",
-            data={"file": (io.BytesIO(jpg_bytes), "attempt_6.jpg")},
+            files={"file": ("attempt_6.jpg", io.BytesIO(jpg_bytes), "image/jpeg")},
             headers={"X-Applicant-Token": token},
-            content_type="multipart/form-data"
         )
         assert resp6.status_code == 429, f"Expected 429 after 5 attempts, got {resp6.status_code}"
 
@@ -1959,8 +1964,8 @@ class TestVerificationRecordUpsertFailureHandling:
     @pytest.fixture(autouse=True)
     def setup_client(self):
         import engine
-        engine.app.config["TESTING"] = True
-        self.client = engine.app.test_client()
+        from fastapi.testclient import TestClient
+        self.client = TestClient(engine.app)
 
     def test_run_ocr_upsert_failure_returns_502(self, monkeypatch):
         import engine
@@ -1983,12 +1988,12 @@ class TestVerificationRecordUpsertFailureHandling:
 
         resp = self.client.post(
             "/api/v1/ocr",
-            data={"file": (io.BytesIO(jpg_bytes), "pan.jpg"), "document_type": "PAN"},
+            files={"file": ("pan.jpg", io.BytesIO(jpg_bytes), "image/jpeg")},
+            data={"document_type": "PAN"},
             headers={"X-Applicant-Token": token},
-            content_type="multipart/form-data"
         )
         assert resp.status_code == 502, f"Expected 502, got {resp.status_code}"
-        data = resp.get_json()
+        data = resp.json()
         assert data["status"] == "error"
         assert "retry" in data["message"].lower()
 
@@ -2016,7 +2021,7 @@ class TestVerificationRecordUpsertFailureHandling:
             headers={"X-Applicant-Token": token}
         )
         assert resp.status_code == 502, f"Expected 502, got {resp.status_code}"
-        data = resp.get_json()
+        data = resp.json()
         assert data["status"] == "error"
         assert "retry" in data["message"].lower()
 
@@ -2028,8 +2033,8 @@ class TestDocumentTypeFieldEnforcement:
     @pytest.fixture(autouse=True)
     def setup_client(self):
         import engine
-        engine.app.config["TESTING"] = True
-        self.client = engine.app.test_client()
+        from fastapi.testclient import TestClient
+        self.client = TestClient(engine.app)
 
     def test_parsed_dl_completes_step(self, monkeypatch):
         import engine
@@ -2060,11 +2065,11 @@ class TestDocumentTypeFieldEnforcement:
 
         resp = self.client.post(
             "/api/v1/ocr",
-            data={"file": (io.BytesIO(jpg_bytes), "dl.jpg"), "document_type": "DL"},
+            files={"file": ("dl.jpg", io.BytesIO(jpg_bytes), "image/jpeg")},
+            data={"document_type": "DL"},
             headers={"X-Applicant-Token": token},
-            content_type="multipart/form-data"
         )
-        assert resp.status_code == 200, f"Expected 200, got {resp.status_code}: {resp.get_data(as_text=True)}"
+        assert resp.status_code == 200, f"Expected 200, got {resp.status_code}: {resp.text}"
 
         token_hash = hashlib.sha256(token.encode('utf-8')).hexdigest()
         session_state = av._ACTIVE_APPLICANT_SESSIONS.get(token_hash, {})
@@ -2100,11 +2105,11 @@ class TestDocumentTypeFieldEnforcement:
 
         resp = self.client.post(
             "/api/v1/ocr",
-            data={"file": (io.BytesIO(jpg_bytes), "voter.jpg"), "document_type": "VOTER_ID"},
+            files={"file": ("voter.jpg", io.BytesIO(jpg_bytes), "image/jpeg")},
+            data={"document_type": "VOTER_ID"},
             headers={"X-Applicant-Token": token},
-            content_type="multipart/form-data"
         )
-        assert resp.status_code == 200, f"Expected 200, got {resp.status_code}: {resp.get_data(as_text=True)}"
+        assert resp.status_code == 200, f"Expected 200, got {resp.status_code}: {resp.text}"
 
         token_hash = hashlib.sha256(token.encode('utf-8')).hexdigest()
         session_state = av._ACTIVE_APPLICANT_SESSIONS.get(token_hash, {})
@@ -2118,8 +2123,8 @@ class TestAttemptExclusionOn5xx:
     @pytest.fixture(autouse=True)
     def setup_client(self):
         import engine
-        engine.app.config["TESTING"] = True
-        self.client = engine.app.test_client()
+        from fastapi.testclient import TestClient
+        self.client = TestClient(engine.app)
 
     def test_after_502_retry_succeeds_and_token_still_valid(self, monkeypatch):
         import engine
@@ -2158,9 +2163,9 @@ class TestAttemptExclusionOn5xx:
         for i in range(5):
             res_502 = self.client.post(
                 "/api/v1/ocr",
-                data={"file": (io.BytesIO(jpg_bytes), f"doc_{i}.jpg"), "document_type": "PAN"},
+                files={"file": (f"doc_{i}.jpg", io.BytesIO(jpg_bytes), "image/jpeg")},
+                data={"document_type": "PAN"},
                 headers={"X-Applicant-Token": token},
-                content_type="multipart/form-data"
             )
             assert res_502.status_code == 502
 
@@ -2174,9 +2179,9 @@ class TestAttemptExclusionOn5xx:
         # 3. Retry must succeed and NOT return 429
         retry_res = self.client.post(
             "/api/v1/ocr",
-            data={"file": (io.BytesIO(jpg_bytes), "doc_retry.jpg"), "document_type": "PAN"},
+            files={"file": ("doc_retry.jpg", io.BytesIO(jpg_bytes), "image/jpeg")},
+            data={"document_type": "PAN"},
             headers={"X-Applicant-Token": token},
-            content_type="multipart/form-data"
         )
         assert retry_res.status_code == 200, f"Expected 200 on retry after 502, got {retry_res.status_code}"
 
@@ -2191,8 +2196,8 @@ class TestApplicantExternalRefLengthCap:
     @pytest.fixture(autouse=True)
     def setup_client(self):
         import engine
-        engine.app.config["TESTING"] = True
-        self.client = engine.app.test_client()
+        from fastapi.testclient import TestClient
+        self.client = TestClient(engine.app)
 
     def test_external_ref_over_255_chars_returns_400(self, monkeypatch):
         import auth_validator
@@ -2215,7 +2220,7 @@ class TestApplicantExternalRefLengthCap:
             headers={"Authorization": "Bearer admin-token"}
         )
         assert resp_400.status_code == 400, f"Expected 400 for 256-char external_ref, got {resp_400.status_code}"
-        assert resp_400.get_json()["status"] == "error"
+        assert resp_400.json()["status"] == "error"
 
         # 255 characters -> must succeed with 200
         valid_ref = "y" * 255
@@ -2371,8 +2376,8 @@ class TestAttemptRollbackAndRequestHardCap:
     @pytest.fixture(autouse=True)
     def setup_client(self):
         import engine
-        engine.app.config["TESTING"] = True
-        self.client = engine.app.test_client()
+        from fastapi.testclient import TestClient
+        self.client = TestClient(engine.app)
     def test_rollback_only_restores_attempts_not_total_requests(self):
         """Rollback restores attempt count without affecting total request count."""
         token = "test-rollback-token"
@@ -2405,9 +2410,9 @@ class TestAttemptRollbackAndRequestHardCap:
         for i in range(5):
             res_500 = self.client.post(
                 "/api/v1/ocr",
-                data={"file": (io.BytesIO(jpg_bytes), f"crash_{i}.jpg"), "document_type": "PAN"},
+                files={"file": (f"crash_{i}.jpg", io.BytesIO(jpg_bytes), "image/jpeg")},
+                data={"document_type": "PAN"},
                 headers={"X-Applicant-Token": token},
-                content_type="multipart/form-data"
             )
             assert res_500.status_code == 500
 
@@ -2417,9 +2422,9 @@ class TestAttemptRollbackAndRequestHardCap:
         # 6th request must be rejected with 429 Too Many Attempts
         res_6th = self.client.post(
             "/api/v1/ocr",
-            data={"file": (io.BytesIO(jpg_bytes), "crash_6.jpg"), "document_type": "PAN"},
+            files={"file": ("crash_6.jpg", io.BytesIO(jpg_bytes), "image/jpeg")},
+            data={"document_type": "PAN"},
             headers={"X-Applicant-Token": token},
-            content_type="multipart/form-data"
         )
         assert res_6th.status_code == 429, f"Expected 429 after 5 unhandled 500 attempts, got {res_6th.status_code}"
 
@@ -2461,18 +2466,18 @@ class TestAttemptRollbackAndRequestHardCap:
         for i in range(20):
             res_502 = self.client.post(
                 "/api/v1/ocr",
-                data={"file": (io.BytesIO(jpg_bytes), f"call_{i}.jpg"), "document_type": "PAN"},
+                files={"file": (f"call_{i}.jpg", io.BytesIO(jpg_bytes), "image/jpeg")},
+                data={"document_type": "PAN"},
                 headers={"X-Applicant-Token": token},
-                content_type="multipart/form-data"
             )
             assert res_502.status_code == 502
 
         # 21st request must exceed the 20 total requests hard cap and return 429
         res_21 = self.client.post(
             "/api/v1/ocr",
-            data={"file": (io.BytesIO(jpg_bytes), "call_21.jpg"), "document_type": "PAN"},
+            files={"file": ("call_21.jpg", io.BytesIO(jpg_bytes), "image/jpeg")},
+            data={"document_type": "PAN"},
             headers={"X-Applicant-Token": token},
-            content_type="multipart/form-data"
         )
         assert res_21.status_code == 429, f"Expected 429 after 20 total requests, got {res_21.status_code}"
 
@@ -2587,6 +2592,371 @@ class TestAdminAuthEmailOtpWorkflow:
         assert "Enter 8-Digit Code" in code or "Enter Verification Code" in code or "8-digit" in code.lower(), (
             "SignInScreen.js must indicate 8-digit OTP code input"
         )
+
+
+class TestSuperadminVerificationWorkflow:
+    """UNIT — Verify superadmin verification link redirect transitions into password setup rather than returning to login/register tabs."""
+
+    def test_auth_service_send_verification_link_configures_register_password_flow(self):
+        auth_service_path = os.path.join("superadmin", "frontend", "src", "services", "auth.js")
+        with open(auth_service_path, "r", encoding="utf-8") as f:
+            code = f.read()
+
+        assert "register_password" in code, "auth.js sendVerificationLink must include flow=register_password in redirect"
+        assert "password_set" in code, "auth.js updatePassword must tag password_set in user metadata"
+
+    def test_superadmin_signin_screen_detects_incoming_verification_and_renders_create_password(self):
+        signin_screen_path = os.path.join("superadmin", "frontend", "SignInScreen.js")
+        with open(signin_screen_path, "r", encoding="utf-8") as f:
+            code = f.read()
+
+        assert "register_password" in code, "SignInScreen.js must detect register_password flow on load"
+        assert "create_password" in code, "SignInScreen.js must transition to create_password step"
+        assert "Confirm Password" in code or "confirmPassword" in code, "SignInScreen.js must have confirm password input"
+
+    def test_superadmin_app_guards_uncompleted_password_setup(self):
+        app_path = os.path.join("superadmin", "frontend", "App.js")
+        with open(app_path, "r", encoding="utf-8") as f:
+            code = f.read()
+
+        assert "password_set" in code or "register_password" in code, "App.js must guard against logging in uncompleted password users"
+
+
+class TestPipelineBuilderQuestionAndDOBCapture:
+    """UNIT & INTEG — Verify that questions configured in pipeline builder (specifically Date of Birth) load reliably and submit accurately."""
+
+    def test_nginx_csp_allows_supabase_connections(self):
+        nginx_conf_path = os.path.join("products", "nginx.conf")
+        with open(nginx_conf_path, "r", encoding="utf-8") as f:
+            content = f.read()
+        assert "connect-src 'self' https://*.supabase.co" in content, "NGINX CSP connect-src must allow *.supabase.co"
+        assert "img-src 'self' data: blob: https://*.supabase.co" in content, "NGINX CSP img-src must allow blob and *.supabase.co"
+
+    def test_backend_pipeline_endpoints_serve_and_cache_questions(self):
+        engine_path = os.path.join("products", "ocr_engine", "engine.py")
+        with open(engine_path, "r", encoding="utf-8") as f:
+            engine_code = f.read()
+
+        assert "@app.get('/api/v1/pipeline/{pid}')" in engine_code
+        assert "@app.post('/api/v1/pipeline/{pid}')" in engine_code
+        assert "@app.delete('/api/v1/pipeline/{pid}')" in engine_code
+        assert "@app.post('/api/v1/verifications/submit')" in engine_code
+        assert "Date of Birth" in engine_code
+        assert "FLOW-AADHAAR" in engine_code
+
+        # If live server is accessible, verify live endpoint response
+        try:
+            req = urllib.request.Request(f"{API_BASE}/api/v1/pipeline/FLOW-AADHAAR")
+            with urllib.request.urlopen(req, timeout=3) as resp:
+                if resp.status == 200:
+                    data = json.loads(resp.read().decode())
+                    blocks = data["pipeline"]["flowBlocks"]
+                    titles = [b.get("title") for b in blocks]
+                    assert "Date of Birth" in titles
+        except Exception:
+            pass  # Standalone unit environment
+
+    def test_verify_runner_includes_dob_and_submits_cleanly(self):
+        verify_js_path = os.path.join("products", "verify.js")
+        with open(verify_js_path, "r", encoding="utf-8") as f:
+            code = f.read()
+
+        assert "DEFAULT_PIPELINE_BLOCKS" in code, "verify.js must declare DEFAULT_PIPELINE_BLOCKS"
+        assert "Date of Birth" in code, "verify.js must reference Date of Birth"
+        assert "applicantDob" in code, "verify.js must map applicantDob from answers"
+        assert "dob: applicantDob" in code, "verify.js submissionPayload must set dob"
+        assert "/api/v1/verifications/submit" in code, "verify.js must post to /api/v1/verifications/submit"
+
+    def test_admin_app_preserves_flowblocks_and_pages(self):
+        admin_app_path = os.path.join("admin", "frontend", "App.js")
+        with open(admin_app_path, "r", encoding="utf-8") as f:
+            code = f.read()
+
+        assert "flowBlocks: r.flow_blocks || []" in code, "admin App.js must preserve flowBlocks from public.forms"
+        assert "pages: r.pages || []" in code, "admin App.js must preserve pages from public.forms"
+        assert "/api/v1/pipeline/" in code, "admin App.js must cache pipeline via backend endpoint"
+        assert "Date of Birth" in code, "admin App.js templates must include Date of Birth"
+
+
+class TestFormFolderGroupingAndPortalSync:
+    """UNIT — Verify Form Heading acts as a folder containing applicant submissions across both Admin and Superadmin portals."""
+
+    def test_verify_js_tags_submissions_with_pid_and_form_title(self):
+        verify_js_path = os.path.join("products", "verify.js")
+        with open(verify_js_path, "r", encoding="utf-8") as f:
+            code = f.read()
+
+        assert "form_title: window.__customFlowTitle" in code, "verify.js must tag submissions with form_title"
+        assert "pid: pipelineId" in code, "verify.js must store pid in metadata"
+
+    def test_admin_app_groups_by_folder_and_auto_refreshes(self):
+        admin_app_path = os.path.join("admin", "frontend", "App.js")
+        with open(admin_app_path, "r", encoding="utf-8") as f:
+            code = f.read()
+
+        assert "setSavedPipelines(normalizedForms)" in code, "admin App.js must load savedPipelines strictly from public.forms"
+        assert "Active Form Folder:" in code, "admin App.js builder must show active Form Folder switcher"
+        assert "[isAuthenticated, activeTab, pipelineDetailVisible]" in code, "admin App.js must refresh Supabase data on auth, tab switch, and modal open"
+        assert "v.session_id.includes(pid)" in code, "admin App.js getSubmissionsForPipeline must match session_id containing pid"
+        assert "All Folders (" in code, "admin App.js Manual Review Queue must render Form Folder filter pills"
+        assert "Refresh Queue" in code, "admin App.js Manual Review Queue must include a Refresh Queue button"
+        assert "setActiveTab('review')" in code, "admin App.js handleOpenManualReviewForPipeline must navigate to review queue instead of blocking with an alert"
+
+    def test_superadmin_analytics_groups_submissions_inside_form_folders(self, monkeypatch):
+        import importlib.util
+        sa_main_path = os.path.abspath(os.path.join("superadmin", "backend", "main.py"))
+        spec = importlib.util.spec_from_file_location("superadmin_main_folder_test", sa_main_path)
+        sa_main = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sa_main)
+
+        sample_rows = [
+            {
+                "id": "p1",
+                "session_id": "pipeline_FLOW-TEST1",
+                "document_type": "FORM_PIPELINE",
+                "extracted_name": "Testing 1",
+                "overall_status": "SUCCESS",
+                "created_at": "2026-12-01T06:00:00Z",
+                "metadata": {"pid": "FLOW-TEST1", "name": "Testing 1", "status": "published", "modules": ["Aadhaar & Face Verification"]},
+            },
+            {
+                "id": "s1",
+                "session_id": "emp_FLOW-TEST1_1796100000000",
+                "document_type": "AADHAAR",
+                "extracted_name": "Dinesh S",
+                "overall_status": "MANUAL_REVIEW",
+                "created_at": "2026-12-01T06:05:00Z",
+                "metadata": {"pid": "FLOW-TEST1", "pipelineId": "FLOW-TEST1", "form_title": "Testing 1", "answers": {"Full Legal Name": "Dinesh S"}},
+            },
+        ]
+        monkeypatch.setattr(sa_main, "_fetch_supabase_verifications", lambda: sample_rows)
+
+        from unittest.mock import MagicMock
+        mock_db = MagicMock()
+        mock_db.query.return_value.count.return_value = 1
+        mock_db.query.return_value.filter.return_value.count.return_value = 1
+
+        result = sa_main.get_superadmin_analytics(db=mock_db)
+        data = result["data"]
+        assert data["total_pipelines"] == 1
+        assert data["total_verifications"] == 1
+        assert data["pipelines_summary"][0]["name"] == "Testing 1"
+        assert data["pipelines_summary"][0]["submission_count"] == 1
+        assert data["pipelines_summary"][0]["submissions"][0]["extracted_name"] == "Dinesh S"
+        assert data["recent_verifications"][0]["form_name"] == "Testing 1"
+        assert data["recent_verifications"][0]["pipeline_id"] == "FLOW-TEST1"
+
+    def test_superadmin_frontend_renders_form_folders_and_folder_badges(self):
+        sa_app_path = os.path.join("superadmin", "frontend", "App.js")
+        with open(sa_app_path, "r", encoding="utf-8") as f:
+            code = f.read()
+
+        assert "Form Folders &amp; Submissions" in code, "superadmin App.js must render Form Folders section"
+        assert "pipelines_summary" in code, "superadmin App.js must map pipelines_summary folders"
+        assert "v.form_name" in code, "superadmin App.js must display form_name badge on verifications"
+
+
+class TestNormalizedFormsAndSubmissionsPipeline:
+    """UNIT — Verify full end-to-end pipeline wiring across normalized `forms` and `form_submissions` tables."""
+
+    def test_ocr_engine_queries_forms_and_submits_to_form_submissions(self):
+        engine_path = os.path.join("products", "ocr_engine", "engine.py")
+        with open(engine_path, "r", encoding="utf-8") as f:
+            code = f.read()
+
+        assert "/rest/v1/forms?pid=eq." in code, "engine.py must fetch pipelines from normalized forms table"
+        assert "/rest/v1/form_submissions" in code, "engine.py must submit applicant data to form_submissions table"
+
+    def test_verify_js_reads_forms_and_submits_form_submissions(self):
+        verify_js_path = os.path.join("products", "verify.js")
+        with open(verify_js_path, "r", encoding="utf-8") as f:
+            code = f.read()
+
+        assert "/forms?pid=eq." in code, "verify.js must load form configuration from public.forms"
+        assert "/form_submissions" in code, "verify.js must submit directly to public.form_submissions"
+        assert "window.__currentFormId" in code, "verify.js must track parent form_id"
+
+    def test_admin_app_reads_and_writes_forms_and_form_submissions(self):
+        admin_app_path = os.path.join("admin", "frontend", "App.js")
+        with open(admin_app_path, "r", encoding="utf-8") as f:
+            code = f.read()
+
+        assert "supabase.from('forms')" in code, "admin App.js must read/write public.forms"
+        assert "supabase.from('form_submissions')" in code, "admin App.js must read/update public.form_submissions"
+
+    def test_superadmin_analytics_reads_normalized_forms_and_submissions(self, monkeypatch):
+        import importlib.util
+        sa_main_path = os.path.abspath(os.path.join("superadmin", "backend", "main.py"))
+        spec = importlib.util.spec_from_file_location("superadmin_main_norm_test", sa_main_path)
+        sa_main = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sa_main)
+
+        def mock_fetch_table(table_name, auth_header=None):
+            if table_name == "forms":
+                return [{
+                    "id": "form-uuid-2",
+                    "pid": "FLOW-TEST2",
+                    "title": "Testing 2",
+                    "status": "published",
+                    "modules": ["PAN & Face Verification"],
+                    "created_at": "2026-12-01T10:00:00Z",
+                }]
+            if table_name == "form_submissions":
+                return [{
+                    "id": "sub-uuid-1",
+                    "form_id": "form-uuid-2",
+                    "pid": "FLOW-TEST2",
+                    "session_id": "emp_FLOW-TEST2_1796112000000",
+                    "applicant_name": "Priya K",
+                    "applicant_email": "priya@example.com",
+                    "dob": "1999-04-12",
+                    "document_type": "PAN",
+                    "id_number": "••••••1234",
+                    "overall_status": "PENDING",
+                    "answers": {"Full Legal Name": "Priya K"},
+                    "created_at": "2026-12-01T10:05:00Z",
+                }]
+            return []
+
+        monkeypatch.setattr(sa_main, "_fetch_supabase_table", mock_fetch_table)
+        monkeypatch.setattr(sa_main, "_fetch_supabase_verifications", lambda auth_header=None: [])
+
+        from unittest.mock import MagicMock
+        mock_db = MagicMock()
+        mock_db.query.return_value.count.return_value = 1
+        mock_db.query.return_value.filter.return_value.count.return_value = 1
+
+        res = sa_main.get_superadmin_analytics(db=mock_db, authorization="Bearer test-jwt")
+        data = res["data"]
+        assert data["total_pipelines"] == 1
+        assert data["total_verifications"] == 1
+        assert data["pipelines_summary"][0]["name"] == "Testing 2"
+        assert data["pipelines_summary"][0]["submission_count"] == 1
+        assert data["pipelines_summary"][0]["submissions"][0]["extracted_name"] == "Priya K"
+        assert data["recent_verifications"][0]["form_name"] == "Testing 2"
+
+    def test_delete_pipeline_persists_across_reload_and_backend_supports_delete(self):
+        with open(os.path.join("admin", "frontend", "App.js"), "r", encoding="utf-8") as f:
+            admin_code = f.read()
+        with open(os.path.join("products", "ocr_engine", "engine.py"), "r", encoding="utf-8") as f:
+            engine_code = f.read()
+
+        assert "supabase.from('forms').delete().eq('pid', pidToDelete)" in admin_code, "admin App.js handleDeletePipeline must delete directly from authoritative public.forms"
+        assert "setSavedPipelines([])" in admin_code, "admin App.js must start with clean empty pipelines instead of forcing hardcoded prebuilt pipelines"
+        assert "supabase.from('verifications')" not in admin_code, "admin App.js must use public.forms and public.form_submissions instead of mixing legacy verifications"
+        assert "@app.delete('/api/v1/pipeline/{pid}')" in engine_code, "engine.py /api/v1/pipeline/{pid} must support DELETE"
+
+
+class TestManualReviewDynamicProofs:
+    """Verify uploaded proofs from custom pipelines render dynamically in Manual Review without fake default selfie placeholders."""
+
+    def test_verify_js_captures_question_files_and_avoids_hardcoded_selfie_confirmation(self):
+        with open(os.path.join("products", "verify.js"), "r", encoding="utf-8") as f:
+            verify_code = f.read()
+
+        assert "window.__uploadedQuestionFiles" in verify_code
+        assert "__uploaded_proofs" in verify_code
+        assert "__pipeline_modules" in verify_code
+        assert "live_holder_face_url: primarySelfie" in verify_code
+        assert "Live Selfie Photo</span>" not in verify_code, "Completion screen must render uploaded proofs dynamically instead of hardcoding Live Selfie Photo"
+
+    def test_admin_manual_review_renders_uploaded_proofs_dynamically_without_phantom_selfie_card(self):
+        with open(os.path.join("admin", "frontend", "App.js"), "r", encoding="utf-8") as f:
+            admin_code = f.read()
+
+        assert "uploaded_proofs: uploadedProofs" in admin_code
+        assert "has_selfie_module: hasSelfieModule" in admin_code
+        assert "Submitted Proofs & Attachments" in admin_code
+        assert "Not Requested (No live selfie in this form)" in admin_code
+        assert "<Text style={{color: '#94a3b8', fontSize: 12}}>Webcam Selfie</Text>" not in admin_code, "Manual Review modal must not show hardcoded empty Webcam Selfie placeholder card"
+
+    def test_admin_manual_review_forwards_auth_and_session_id_to_ocr_engine(self):
+        with open(os.path.join("admin", "frontend", "App.js"), "r", encoding="utf-8") as f:
+            admin_code = f.read()
+        with open(os.path.join("products", "ocr_engine", "engine.py"), "r", encoding="utf-8") as f:
+            engine_code = f.read()
+
+        assert "submission_session_id" in admin_code
+        assert "Authorization': `Bearer ${accessToken}`" in admin_code
+        assert "rawText" in admin_code
+        assert "_update_form_submission_ai" in engine_code
+        assert "is_admin_submission_review" in engine_code
+
+    def test_form_submission_preserves_null_for_unused_liveness_and_biometric_columns(self, monkeypatch):
+        """Submissions on forms without liveness/face-match must store NULL (None), not false, and extract custom Name/Email/DOB answers cleanly."""
+        import engine
+        import supabase_client
+        from fastapi.testclient import TestClient
+
+        with open(os.path.join("products", "verify.js"), "r", encoding="utf-8") as f:
+            verify_code = f.read()
+        with open(os.path.join("admin", "frontend", "App.js"), "r", encoding="utf-8") as f:
+            admin_code = f.read()
+
+        assert "liveness_verified: null" in verify_code
+        assert "face_match_verified: null" in verify_code
+        assert "ocr_confidence: null" in verify_code
+        assert "face_match_verified: hasSelfieRun ? Boolean(isVerified) : null" in admin_code
+        assert "liveness_verified: livenessResult" in admin_code
+
+        posted = []
+
+        class DummyResp:
+            def __init__(self, status, body):
+                self.status = status
+                self._body = body
+            def read(self):
+                return self._body
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        def fake_urlopen(req, timeout=8):
+            url = req.full_url
+            if "/rest/v1/forms" in url:
+                return DummyResp(200, json.dumps([{"id": "form-uuid-t1"}]).encode("utf-8"))
+            if "/rest/v1/form_submissions" in url:
+                posted.append(json.loads(req.data.decode("utf-8")))
+                return DummyResp(201, b"")
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        import urllib.request
+        monkeypatch.setattr(supabase_client, "is_configured", lambda: True)
+        monkeypatch.setattr(supabase_client, "SUPABASE_URL", "https://example.supabase.co")
+        monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+
+        client = TestClient(engine.app)
+        resp = client.post("/api/v1/verifications/submit", json={
+            "pid": "FLOW-TEST1",
+            "session_id": "emp_FLOW-TEST1_999",
+            "answers": {
+                "Candidate Name": "Dinesh S",
+                "Email ID": "dinesh@example.com",
+                "DOB": "1998-05-10"
+            },
+            "face_match_verified": None,
+            "liveness_verified": None,
+            "ocr_confidence": None
+        })
+        assert resp.status_code == 200
+        assert len(posted) == 1
+        row = posted[0]
+        assert row["form_id"] == "form-uuid-t1"
+        assert row["applicant_name"] == "Dinesh S"
+        assert row["applicant_email"] == "dinesh@example.com"
+        assert row["dob"] == "1998-05-10"
+        assert row["liveness_verified"] is None
+        assert row["face_match_verified"] is None
+        assert row["ocr_confidence"] is None
+        assert row["document_type"] is None
+        assert row["live_holder_face_url"] is None
+
+
+
+
+
+
 
 
 

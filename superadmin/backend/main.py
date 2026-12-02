@@ -94,75 +94,256 @@ def read_root():
 # Real Supabase Analytics & Verification Telemetry
 # ---------------------------------------------------------------------------
 
-def _fetch_supabase_verifications():
-    """Fetches real verifications from Supabase service API."""
+def _fetch_supabase_table(table_name: str, auth_header: Optional[str] = None):
+    """Fetches rows from a Supabase REST table, forwarding the caller's Bearer JWT if no service_role key is set."""
     s_url = auth_validator.SUPABASE_URL
     s_key = auth_validator.SUPABASE_SERVICE_ROLE_KEY or auth_validator.SUPABASE_KEY
-    if not s_url or not s_key:
+    if not s_url or not s_key or s_key == "placeholder-key" or s_url.startswith("https://placeholder"):
         return []
 
-    req_url = f"{s_url}/rest/v1/verifications?select=*&order=created_at.desc"
+    bearer = auth_validator.SUPABASE_SERVICE_ROLE_KEY
+    if not bearer and isinstance(auth_header, str) and auth_header.lower().startswith("bearer "):
+        bearer = auth_header[7:].strip()
+    if not bearer:
+        bearer = s_key
+
+    req_url = f"{s_url}/rest/v1/{table_name}?select=*&order=created_at.desc"
     headers = {
         "apikey": s_key,
-        "Authorization": f"Bearer {s_key}",
+        "Authorization": f"Bearer {bearer}",
     }
     try:
         req = urllib.request.Request(req_url, headers=headers, method="GET")
         with urllib.request.urlopen(req, timeout=8) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except Exception as e:
-        print(f"[analytics] Supabase verifications fetch warning: {e}")
+        print(f"[analytics] Supabase {table_name} fetch warning: {e}")
         return []
 
-@app.get("/api/v1/superadmin/analytics")
-def get_superadmin_analytics(db: Session = Depends(get_db)):
-    """
-    Returns live platform analytics computed directly from actual Supabase verifications.
-    """
-    rows = _fetch_supabase_verifications()
+def _fetch_supabase_verifications(auth_header: Optional[str] = None):
+    """Fetches real verifications from Supabase service API."""
+    return _fetch_supabase_table("verifications", auth_header=auth_header)
 
-    pipelines = [r for r in rows if r.get("document_type") == "FORM_PIPELINE" or str(r.get("session_id", "")).startswith("pipeline_")]
-    applicant_verifications = [r for r in rows if r.get("document_type") != "FORM_PIPELINE" and not str(r.get("session_id", "")).startswith("pipeline_")]
+def _is_real_supabase_configured() -> bool:
+    s_url = auth_validator.SUPABASE_URL or ""
+    s_key = auth_validator.SUPABASE_SERVICE_ROLE_KEY or auth_validator.SUPABASE_KEY or ""
+    return bool(
+        s_url
+        and s_key
+        and s_key != "placeholder-key"
+        and not s_url.startswith("https://placeholder")
+        and not s_url.startswith("https://your-project-ref")
+    )
+
+@app.get("/api/v1/superadmin/analytics")
+def get_superadmin_analytics(db: Session = Depends(get_db), authorization: Optional[str] = Header(default=None)):
+    """
+    Returns live platform analytics computed directly from Supabase `public.forms` and `public.form_submissions`.
+    Falls back to `_fetch_supabase_verifications` only when running in placeholder/mocked unit-test environments.
+    """
+    auth_header = authorization if isinstance(authorization, str) else None
+    real_supabase = _is_real_supabase_configured()
+    forms_rows = _fetch_supabase_table("forms", auth_header=auth_header)
+    submission_rows = _fetch_supabase_table("form_submissions", auth_header=auth_header)
+
+    legacy_rows = [] if real_supabase else (_fetch_supabase_verifications() if not auth_header else _fetch_supabase_verifications(auth_header))
+
+    legacy_pipelines = [r for r in (legacy_rows or []) if r.get("document_type") == "FORM_PIPELINE" or str(r.get("session_id", "")).startswith("pipeline_")]
+    legacy_submissions = [r for r in (legacy_rows or []) if r.get("document_type") != "FORM_PIPELINE" and not str(r.get("session_id", "")).startswith("pipeline_")]
 
     total_companies = db.query(Company).count()
     active_superadmins = db.query(AuthorizedSuperadmin).filter(AuthorizedSuperadmin.status == "ACTIVE").count()
 
+    # Build lookup map from pipeline PID -> folder summary (prefer normalized `forms` table)
+    folder_map = {}
+    ordered_folders = []
+    for p in (forms_rows or []):
+        pid = str(p.get("pid") or "").strip()
+        if not pid:
+            continue
+        folder = {
+            "id": p.get("id"),
+            "pid": pid,
+            "session_id": f"pipeline_{pid}",
+            "name": p.get("title") or "Untitled form",
+            "status": p.get("status") or "draft",
+            "overall_status": "SUCCESS" if p.get("status") == "published" else "PENDING",
+            "modules": p.get("modules") or [],
+            "created_at": p.get("created_at"),
+            "submissions": [],
+        }
+        if pid not in folder_map:
+            folder_map[pid] = folder
+            ordered_folders.append(folder)
+
+    for p in legacy_pipelines:
+        if forms_rows:
+            # Normalized `public.forms` is the authoritative folder source; do not resurrect deleted forms
+            continue
+        meta = p.get("metadata") or {}
+        if not isinstance(meta, dict):
+            meta = {}
+        if meta.get("deleted") is True:
+            continue
+        sess = str(p.get("session_id") or "")
+        pid = meta.get("pid") or (sess[len("pipeline_"):] if sess.startswith("pipeline_") else sess)
+        name = meta.get("name") or p.get("extracted_name") or "Untitled form"
+        if pid and pid not in folder_map:
+            folder = {
+                "pid": pid,
+                "session_id": sess,
+                "name": name,
+                "status": meta.get("status") or ("published" if p.get("overall_status") == "SUCCESS" else "draft"),
+                "overall_status": p.get("overall_status"),
+                "modules": meta.get("modules") or [],
+                "created_at": p.get("created_at"),
+                "submissions": [],
+            }
+            folder_map[pid] = folder
+            ordered_folders.append(folder)
+
+    # Combine normalized `form_submissions` with any unmigrated legacy rows (deduped by session_id)
+    seen_sessions = set()
+    combined_submissions = []
+    for s in (submission_rows or []):
+        sess = s.get("session_id")
+        if sess:
+            seen_sessions.add(sess)
+        combined_submissions.append({
+            "id": s.get("id"),
+            "form_id": s.get("form_id"),
+            "session_id": sess,
+            "extracted_name": s.get("applicant_name") or "Applicant",
+            "applicant_email": s.get("applicant_email"),
+            "dob": s.get("dob"),
+            "document_type": s.get("document_type") or "ID",
+            "id_number": s.get("id_number"),
+            "ocr_confidence": s.get("ocr_confidence") or 0,
+            "face_match_verified": s.get("face_match_verified"),
+            "overall_status": s.get("overall_status") or "PENDING",
+            "rejection_reason": s.get("rejection_reason"),
+            "created_at": s.get("created_at"),
+            "metadata": {
+                "pid": s.get("pid"),
+                "pipelineId": s.get("pid"),
+                "answers": s.get("answers") or {},
+            },
+        })
+
+    for a in legacy_submissions:
+        sess = a.get("session_id")
+        if sess and sess in seen_sessions:
+            continue
+        if sess:
+            seen_sessions.add(sess)
+        combined_submissions.append(a)
+
+    def _resolve_pid(row):
+        meta = row.get("metadata") or {}
+        if not isinstance(meta, dict):
+            meta = {}
+        pid = meta.get("pipelineId") or meta.get("pid") or meta.get("pipeline_id")
+        if pid:
+            return str(pid)
+        sess = str(row.get("session_id") or "")
+        if sess.startswith("emp_") and len(sess.split("_")) >= 2:
+            return sess.split("_")[1]
+        if "FLOW-" in sess:
+            return "FLOW-" + sess.split("FLOW-")[1].split("_")[0]
+        return ""
+
     doc_breakdown = {}
     status_breakdown = {}
-    for a in applicant_verifications:
+    enriched_verifications = []
+
+    for a in combined_submissions:
         dtype = a.get("document_type") or "unknown"
         doc_breakdown[dtype] = doc_breakdown.get(dtype, 0) + 1
         st = a.get("overall_status") or "PENDING"
         status_breakdown[st] = status_breakdown.get(st, 0) + 1
 
+        meta = a.get("metadata") or {}
+        if not isinstance(meta, dict):
+            meta = {}
+        pid = _resolve_pid(a)
+        matched_folder = folder_map.get(pid)
+        if not matched_folder and a.get("form_id"):
+            for f in ordered_folders:
+                if f.get("id") == a.get("form_id"):
+                    matched_folder = f
+                    break
+        if not matched_folder and meta.get("form_title") and meta.get("form_title") != "Untitled form":
+            for f in ordered_folders:
+                if f["name"] == meta.get("form_title"):
+                    matched_folder = f
+                    break
+
+        form_name = (matched_folder["name"] if matched_folder else None) or meta.get("form_title") or (pid or "Direct Verification")
+        enriched = dict(a)
+        enriched["pipeline_id"] = pid
+        enriched["form_name"] = form_name
+        enriched_verifications.append(enriched)
+
+        if matched_folder:
+            raw_answers = meta.get("answers") or a.get("answers") or {}
+            clean_answers = (
+                {k: v for k, v in raw_answers.items() if not str(k).startswith("__")}
+                if isinstance(raw_answers, dict)
+                else {}
+            )
+            matched_folder["submissions"].append({
+                "id": a.get("id"),
+                "session_id": a.get("session_id"),
+                "extracted_name": a.get("extracted_name"),
+                "applicant_email": a.get("applicant_email"),
+                "document_type": a.get("document_type"),
+                "id_number": a.get("id_number"),
+                "overall_status": a.get("overall_status"),
+                "dob": a.get("dob"),
+                "created_at": a.get("created_at"),
+                "answers": clean_answers,
+            })
+
+    pipelines_summary = []
+    for f in ordered_folders:
+        pipelines_summary.append({
+            "id": f.get("id"),
+            "pid": f["pid"],
+            "session_id": f["session_id"],
+            "name": f["name"],
+            "status": f["status"],
+            "overall_status": f["overall_status"],
+            "modules": f["modules"],
+            "created_at": f["created_at"],
+            "submission_count": len(f["submissions"]),
+            "submissions": f["submissions"],
+        })
+
     return {
         "status": "success",
         "data": {
             "total_companies": total_companies,
-            "total_pipelines": len(pipelines),
-            "total_verifications": len(applicant_verifications),
+            "total_pipelines": len(ordered_folders),
+            "total_verifications": len(combined_submissions),
             "active_superadmins": active_superadmins,
             "document_breakdown": doc_breakdown,
             "status_breakdown": status_breakdown,
-            "recent_verifications": applicant_verifications[:15],
-            "pipelines_summary": [
-                {
-                    "session_id": p.get("session_id"),
-                    "name": p.get("extracted_name") or "Verification Pipeline",
-                    "status": p.get("overall_status"),
-                    "created_at": p.get("created_at"),
-                }
-                for p in pipelines[:10]
-            ]
+            "recent_verifications": enriched_verifications[:50],
+            "pipelines_summary": pipelines_summary[:50],
         }
     }
 
 @app.get("/api/v1/b2b/dashboard")
-def get_b2b_dashboard(db: Session = Depends(get_db)):
-    """Legacy endpoint synchronized with live Supabase counts."""
-    rows = _fetch_supabase_verifications()
-    pipelines = [r for r in rows if r.get("document_type") == "FORM_PIPELINE" or str(r.get("session_id", "")).startswith("pipeline_")]
-    applicant_verifications = [r for r in rows if r.get("document_type") != "FORM_PIPELINE" and not str(r.get("session_id", "")).startswith("pipeline_")]
+def get_b2b_dashboard(db: Session = Depends(get_db), authorization: Optional[str] = Header(default=None)):
+    """Endpoint synchronized with live Supabase `public.forms` and `public.form_submissions`."""
+    auth_header = authorization if isinstance(authorization, str) else None
+    if _is_real_supabase_configured():
+        pipelines = _fetch_supabase_table("forms", auth_header=auth_header) or []
+        applicant_verifications = _fetch_supabase_table("form_submissions", auth_header=auth_header) or []
+    else:
+        rows = _fetch_supabase_verifications()
+        pipelines = [r for r in rows if r.get("document_type") == "FORM_PIPELINE" or str(r.get("session_id", "")).startswith("pipeline_")]
+        applicant_verifications = [r for r in rows if r.get("document_type") != "FORM_PIPELINE" and not str(r.get("session_id", "")).startswith("pipeline_")]
 
     return {
         "status": "success",
@@ -421,6 +602,8 @@ def check_account_endpoint(req: CheckAccountRequest):
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to check user account: {str(e)}")
 
+VERIFICATION_LINK_TTL_SECONDS = 120
+
 class MagicLinkRequest(BaseModel):
     email: str
     link_type: str = "magiclink"
@@ -447,12 +630,13 @@ def generate_magic_link_endpoint(req: MagicLinkRequest):
     }
     
     req_type = "recovery" if req.link_type == "recovery" else "magiclink"
+    redirect_url = "http://localhost:8081" if req_type == "recovery" else "http://localhost:8081/?flow=register_password"
     
     payload = json.dumps({
         "type": req_type,
         "email": clean_email,
         "options": {
-            "redirect_to": "http://localhost:8081"
+            "redirect_to": redirect_url
         }
     }).encode("utf-8")
 
@@ -466,7 +650,8 @@ def generate_magic_link_endpoint(req: MagicLinkRequest):
                 "status": "success",
                 "action_link": action_link,
                 "email_otp": email_otp,
-                "message": f"Verification link generated for {clean_email}"
+                "expires_in": VERIFICATION_LINK_TTL_SECONDS,
+                "message": f"Verification link generated for {clean_email} (valid for {VERIFICATION_LINK_TTL_SECONDS}s)"
             }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to generate Supabase link: {str(e)}")

@@ -48,7 +48,18 @@ const DEFAULT_PREBUILT_PIPELINES = [
     link: 'http://localhost:5174/verify.html?flow=FORM%2CAADHAAR_FACE&pid=FLOW-AADHAAR',
     status: 'published',
     created_at: 'Live',
-    themeColor: '#008080'
+    themeColor: '#008080',
+    fields: [
+      { id: 'f1', title: 'Full Legal Name', type: 'short_answer', required: true },
+      { id: 'f2', title: 'Work Email Address', type: 'short_answer', required: true },
+      { id: 'f3', title: 'Date of Birth', type: 'date', required: true }
+    ],
+    flowBlocks: [
+      { id: 'q-1', kind: 'question', type: 'short_answer', title: 'Full Legal Name', required: true },
+      { id: 'q-2', kind: 'question', type: 'short_answer', title: 'Work Email Address', required: true },
+      { id: 'q-3', kind: 'question', type: 'date', title: 'Date of Birth', required: true },
+      { id: 'm-1', kind: 'module', moduleId: 'AADHAAR_FACE', name: 'Aadhaar & Face Verification' }
+    ]
   },
   {
     pid: 'FLOW-PAN',
@@ -58,7 +69,18 @@ const DEFAULT_PREBUILT_PIPELINES = [
     link: 'http://localhost:5174/verify.html?flow=FORM%2CPAN_FACE&pid=FLOW-PAN',
     status: 'published',
     created_at: 'Live',
-    themeColor: '#008080'
+    themeColor: '#008080',
+    fields: [
+      { id: 'f1', title: 'Full Legal Name', type: 'short_answer', required: true },
+      { id: 'f2', title: 'Work Email Address', type: 'short_answer', required: true },
+      { id: 'f3', title: 'Date of Birth', type: 'date', required: true }
+    ],
+    flowBlocks: [
+      { id: 'q-1', kind: 'question', type: 'short_answer', title: 'Full Legal Name', required: true },
+      { id: 'q-2', kind: 'question', type: 'short_answer', title: 'Work Email Address', required: true },
+      { id: 'q-3', kind: 'question', type: 'date', title: 'Date of Birth', required: true },
+      { id: 'm-1', kind: 'module', moduleId: 'PAN_FACE', name: 'PAN & Face Verification' }
+    ]
   }
 ];
 
@@ -163,6 +185,15 @@ export default function App() {
   const [stats, setStats] = useState({ pipelines_built: 0, links_generated: 0, verifications_completed: 0 });
   const [recentVerifications, setRecentVerifications] = useState([]);
   const [rawSupabaseRows, setRawSupabaseRows] = useState([]);
+  const [refreshingData, setRefreshingData] = useState(false);
+  const [actionToast, setActionToast] = useState('');
+
+  const showActionToast = (msg) => {
+    setActionToast(msg);
+    setTimeout(() => {
+      setActionToast(prev => (prev === msg ? '' : prev));
+    }, 3000);
+  };
 
   // --- Pipeline Builder & Manage Links State ---
   const [availableModules, setAvailableModules] = useState([]);
@@ -185,31 +216,17 @@ export default function App() {
   const publishForm = async () => {
     setPublishStep('published');
     if (currentPid) {
-      setSavedPipelines(prev => {
-        const updated = prev.map(p => p.pid === currentPid ? { ...p, status: 'published' } : p);
-        try {
-          if (typeof window !== 'undefined' && window.localStorage) {
-            localStorage.setItem('verifyyy_saved_pipelines', JSON.stringify(updated));
-          }
-        } catch (e) {}
-        return updated;
-      });
+      setSavedPipelines(prev => prev.map(p => p.pid === currentPid ? { ...p, status: 'published' } : p));
 
-      // Sync published status to Supabase
+      // Sync published status directly to `public.forms`
       try {
-        const target = savedPipelines.find(p => p.pid === currentPid);
-        const meta = {
-          ...(target || {}),
-          pid: currentPid,
+        const { error: fErr } = await supabase.from('forms').update({
           status: 'published',
           updated_at: new Date().toISOString()
-        };
-        await supabase.from('verifications').update({
-          overall_status: 'SUCCESS',
-          metadata: meta
-        }).eq('session_id', `pipeline_${currentPid}`);
-      } catch (sbErr) {
-        console.warn("Could not publish status to Supabase:", sbErr);
+        }).eq('pid', currentPid);
+        if (fErr) console.warn("Could not publish form in forms table:", fErr.message);
+      } catch (fErr) {
+        console.warn("Could not publish form in forms table:", fErr);
       }
     }
   };
@@ -280,12 +297,15 @@ export default function App() {
     if (typeof navigator !== 'undefined' && navigator.clipboard) {
       navigator.clipboard.writeText(cleanText);
       setLinkCopied(true);
+      showActionToast('📋 Verification link copied to clipboard!');
       setTimeout(() => setLinkCopied(false), 2500);
     }
   };
 
   // --- Manual Review State ---
   const [reviewQueue, setReviewQueue] = useState([]);
+  const [reviewFolderFilter, setReviewFolderFilter] = useState('all'); // 'all' | pid
+  const [reviewNotice, setReviewNotice] = useState('');
   const [selectedReview, setSelectedReview] = useState(null);
   const [reviewModalVisible, setReviewModalVisible] = useState(false);
   const [isAiRunning, setIsAiRunning] = useState(false);
@@ -354,71 +374,12 @@ export default function App() {
     Linking.getInitialURL().then(handleAuthUrl);
     const linkSub = Linking.addEventListener('url', ({ url }) => handleAuthUrl(url));
 
-    // 2. Load local storage persistence & flush previous stale forms
-    let localStats = { pipelines_built: 2, links_generated: 2, verifications_completed: 0 };
-    let localVers = [];
-    let localPipes = [];
+    // 2. Initialize clean empty state and load authoritative records from Supabase (`forms` + `form_submissions`)
+    setStats({ pipelines_built: 0, links_generated: 0, verifications_completed: 0 });
+    setRecentVerifications([]);
+    setSavedPipelines([]);
 
-    const STORAGE_CLEAN_VERSION = 'verifyyy_v2026_11_22_new_clean';
-
-    try {
-      if (typeof window !== 'undefined' && window.localStorage) {
-        // Automatically purge old mock forms from previous sessions
-        if (localStorage.getItem('verifyyy_app_clean_ver') !== STORAGE_CLEAN_VERSION) {
-          localStorage.removeItem('verifyyy_saved_pipelines');
-          localStorage.removeItem('verifyyy_recent_verifications');
-          localStorage.removeItem('verifyyy_local_submissions');
-          localStorage.setItem('verifyyy_app_clean_ver', STORAGE_CLEAN_VERSION);
-        }
-
-        const savedStats = localStorage.getItem('verifyyy_admin_stats');
-        if (savedStats) localStats = JSON.parse(savedStats);
-
-        const savedVers = localStorage.getItem('verifyyy_recent_verifications');
-        if (savedVers) localVers = JSON.parse(savedVers);
-
-        const savedP = localStorage.getItem('verifyyy_saved_pipelines');
-        if (savedP) {
-          const parsed = JSON.parse(savedP);
-          if (Array.isArray(parsed) && parsed.length > 0) {
-            localPipes = parsed
-              .filter(p => {
-                const n = (p.name || '').toLowerCase();
-                return !(
-                  n.includes('employee background') ||
-                  n.includes('vendor tax') ||
-                  n.includes('biometric liveness') ||
-                  n.includes('workforce') ||
-                  n.includes('tax & pan') ||
-                  n.includes('high-risk')
-                );
-              })
-              .map(p => ({
-                ...p,
-                link: (p.link || '').replace(/\/verify\.html\/+verify\.html/g, '/verify.html'),
-                status: p.status || 'published'
-              }));
-          }
-        }
-      }
-    } catch (e) {
-      console.warn("Could not load from localStorage:", e);
-    }
-
-    if (!localPipes || localPipes.length === 0) {
-      localPipes = DEFAULT_PREBUILT_PIPELINES;
-      try {
-        if (typeof window !== 'undefined' && window.localStorage) {
-          localStorage.setItem('verifyyy_saved_pipelines', JSON.stringify(localPipes));
-        }
-      } catch (e) {}
-    }
-
-    setStats(localStats);
-    setRecentVerifications(localVers);
-    setSavedPipelines(localPipes);
-
-    // 2. Fetch live verifications from Supabase API
+    // Fetch live forms & submissions from Supabase
     fetchSupabaseData();
 
     // Available modules for pipeline builder
@@ -437,176 +398,173 @@ export default function App() {
     };
   }, []);
 
+  useEffect(() => {
+    if (isAuthenticated && (pipelineDetailVisible || activeTab === 'dashboard' || activeTab === 'links' || activeTab === 'review')) {
+      fetchSupabaseData();
+    }
+  }, [isAuthenticated, activeTab, pipelineDetailVisible]);
+
   const fetchSupabaseData = async () => {
+    setRefreshingData(true);
     try {
-      let rows = null;
-      // 1. Query Supabase directly
-      const { data: dbRows, error: dbErr } = await supabase
-        .from('verifications')
-        .select('*')
-        .order('created_at', { ascending: false });
+      // Query authoritative normalized tables (`public.forms` and `public.form_submissions`)
+      const [formsRes, subsRes] = await Promise.all([
+        supabase.from('forms').select('*').order('created_at', { ascending: false }),
+        supabase.from('form_submissions').select('*').order('created_at', { ascending: false })
+      ]);
 
-      if (!dbErr && Array.isArray(dbRows)) {
-        rows = dbRows;
-      } else {
-        // Fallback to backend API if needed
-        try {
-          const { data: sessionData } = await supabase.auth.getSession();
-          const headers = {};
-          if (sessionData?.session?.access_token) {
-            headers['Authorization'] = `Bearer ${sessionData.session.access_token}`;
-          }
-          const resp = await fetch(`${API_BASE_URL}/api/v1/supabase/list`, {
-            headers,
-            signal: (typeof AbortSignal !== 'undefined' && AbortSignal.timeout) ? AbortSignal.timeout(2000) : undefined
-          });
-          const data = await resp.json();
-          if (data.status === 'success' && Array.isArray(data.data)) {
-            rows = data.data;
-          }
-        } catch (e) {}
+      if (formsRes.error) {
+        console.warn("Supabase forms query error:", formsRes.error.message);
+      }
+      if (subsRes.error) {
+        console.warn("Supabase form_submissions query error:", subsRes.error.message);
       }
 
-      // Merge with any locally submitted employee submissions
-      let localSubmissions = [];
-      try {
-        if (typeof window !== 'undefined' && window.localStorage) {
-          localSubmissions = JSON.parse(localStorage.getItem('verifyyy_local_submissions') || '[]');
+      const formsRows = (!formsRes.error && Array.isArray(formsRes.data)) ? formsRes.data : [];
+      const submissionRows = (!subsRes.error && Array.isArray(subsRes.data)) ? subsRes.data : [];
+
+      // 1. Map forms directly from `public.forms` (0 rows in DB = 0 pipelines in UI)
+      const normalizedForms = formsRows
+        .filter(r => r.status !== 'archived')
+        .map(r => ({
+          id: r.id,
+          pid: r.pid,
+          name: r.title || 'Untitled form',
+          description: r.description || '',
+          fields: r.fields || [],
+          flowBlocks: r.flow_blocks || [],
+          pages: r.pages || [],
+          modules: r.modules || [],
+          flowParams: r.flow_params || 'FORM,AADHAAR_FACE',
+          link: (r.share_link || '').replace(/\/verify\.html\/+verify\.html/g, '/verify.html') || `http://localhost:5174/verify.html?flow=${encodeURIComponent(r.flow_params || 'FORM,AADHAAR_FACE')}&pid=${r.pid}`,
+          status: r.status || 'draft',
+          created_at: r.created_at ? new Date(r.created_at).toLocaleDateString() : 'Live',
+          themeColor: r.theme_color || '#008080'
+        }));
+
+      setSavedPipelines(normalizedForms);
+
+      const pipelineNameByPid = {};
+      const pipelineNameById = {};
+      const pipelineByPid = {};
+      const pipelineById = {};
+      normalizedForms.forEach(m => {
+        if (m.pid) {
+          pipelineNameByPid[m.pid] = m.name || m.pid;
+          pipelineByPid[m.pid] = m;
         }
-      } catch (e) {}
-
-      if (localSubmissions.length > 0) {
-        const existingSessions = new Set(((rows || []).map(r => r.session_id)));
-        const newLocal = localSubmissions.filter(s => !existingSessions.has(s.session_id));
-        rows = [...newLocal, ...(rows || [])];
-      }
-
-      if (rows && Array.isArray(rows)) {
-        setRawSupabaseRows(rows);
-
-        // 2. Separate saved pipeline forms from applicant verification submissions
-        const pipelineRecords = rows.filter(r => r.document_type === 'FORM_PIPELINE' || (r.session_id && r.session_id.startsWith('pipeline_')));
-        const applicantRecords = rows.filter(r => r.document_type !== 'FORM_PIPELINE' && (!r.session_id || !r.session_id.startsWith('pipeline_')));
-
-        // 3. Hydrate savedPipelines from Supabase
-        if (pipelineRecords.length > 0) {
-          const cloudPipes = pipelineRecords
-            .map(r => {
-              const meta = r.metadata || {};
-              const cleanLink = (meta.link || '').replace(/\/verify\.html\/+verify\.html/g, '/verify.html');
-              return {
-                pid: meta.pid || r.session_id.replace(/^pipeline_/, ''),
-                name: meta.name || r.extracted_name || 'Untitled form',
-                description: meta.description || '',
-                fields: meta.fields || [],
-                modules: meta.modules || [],
-                flowParams: meta.flowParams || '',
-                link: cleanLink,
-                status: meta.status || (r.overall_status === 'SUCCESS' ? 'published' : 'draft'),
-                created_at: r.created_at ? new Date(r.created_at).toLocaleDateString() : 'Live',
-                themeColor: meta.themeColor || '#008080'
-              };
-            })
-            .filter(p => {
-              const n = (p.name || '').toLowerCase();
-              return !(
-                n.includes('employee background') ||
-                n.includes('vendor tax') ||
-                n.includes('biometric liveness') ||
-                n.includes('workforce') ||
-                n.includes('tax & pan') ||
-                n.includes('high-risk')
-              );
-            });
-
-          const merged = [...DEFAULT_PREBUILT_PIPELINES];
-          cloudPipes.forEach(cp => {
-            if (!merged.some(m => m.pid === cp.pid || m.name === cp.name)) {
-              merged.push(cp);
-            }
-          });
-
-          setSavedPipelines(merged);
-          try {
-            if (typeof window !== 'undefined' && window.localStorage) {
-              localStorage.setItem('verifyyy_saved_pipelines', JSON.stringify(merged));
-            }
-          } catch (e) {}
+        if (m.id) {
+          pipelineNameById[m.id] = m.name || m.pid;
+          pipelineById[m.id] = m;
         }
+      });
 
-        // 4. Map applicant submissions
-        const mappedVers = applicantRecords.map((r, idx) => {
-          const isMatched = (r.face_match_verified === true || r.overall_status === 'SUCCESS' || r.overall_status === 'APPROVED');
-          const isFailed = (r.overall_status === 'FAILED' || r.overall_status === 'REJECTED');
-          const pId = r.metadata?.pipelineId || 
-                      (r.session_id && r.session_id.startsWith('emp_') ? r.session_id.split('_')[1] : null) ||
-                      (r.session_id && r.session_id.includes('FLOW-') ? ('FLOW-' + r.session_id.split('FLOW-')[1].split('_')[0]) : null) ||
-                      '';
-          
-          return {
-            id: r.session_id ? `APP-${r.session_id.substr(0, 6).toUpperCase()}` : `APP-00${idx + 1}`,
-            session_id: r.session_id,
-            pipeline_id: pId,
-            user: r.extracted_name || (r.metadata?.answers && (r.metadata.answers['Full Legal Name'] || r.metadata.answers['Name'] || r.metadata.answers['Work Email Address'])) || r.id_number || `Applicant-${idx + 1}`,
-            id_number: r.id_number || (r.metadata?.ocr_fields?.id_number || r.metadata?.ocr_fields?.pan_number || r.metadata?.ocr_fields?.aadhaar_number) || 'Pending AI',
-            doc_type: (r.document_type || r.metadata?.document_type || 'ID').toUpperCase(),
-            date: r.created_at ? new Date(r.created_at).toLocaleDateString() : 'Recently',
-            status: isMatched ? 'APPROVED' : (isFailed ? 'REJECTED' : (r.overall_status === 'MANUAL_REVIEW' ? 'NEEDS_REVIEW' : 'PENDING')),
-            matched: isMatched,
-            answers: r.metadata?.answers || {},
-            extracted_face_url: r.extracted_face_url || r.metadata?.document_image || null,
-            live_holder_face_url: r.live_holder_face_url || r.metadata?.selfie_image || null,
-            pipeline_results: r.metadata?.pipeline_results || r.metadata?.ai_results || null,
-            reason: r.overall_status === 'MANUAL_REVIEW' ? 'Ready for Local AI Verification' : 'Biometric / OCR Verification Incomplete',
-            rawRow: r
-          };
+      // 2. Map submissions directly from `public.form_submissions`
+      const mappedVers = submissionRows.map((s, idx) => {
+        const isMatched = (s.face_match_verified === true || s.overall_status === 'APPROVED');
+        const isFailed = (s.overall_status === 'FAILED' || s.overall_status === 'REJECTED');
+        const pId = s.pid || '';
+        const parentForm = (s.form_id && pipelineById[s.form_id]) || (pId && pipelineByPid[pId]) || null;
+        const resolvedFormTitle = parentForm?.name || (s.form_id && pipelineNameById[s.form_id]) || (pId && pipelineNameByPid[pId]) || pId || 'Form';
+
+        const rawAnswers = (s.answers && typeof s.answers === 'object' && !Array.isArray(s.answers)) ? s.answers : {};
+        const cleanAnswers = {};
+        Object.entries(rawAnswers).forEach(([k, v]) => {
+          if (!String(k).startsWith('__')) {
+            cleanAnswers[k] = v;
+          }
         });
 
-        if (mappedVers.length > 0) {
-          setRecentVerifications(mappedVers);
+        const derivedFormModules = (parentForm?.modules && parentForm.modules.length > 0)
+          ? parentForm.modules
+          : (parentForm?.flowBlocks || []).filter(b => b.kind === 'module').map(m => m.moduleId).filter(Boolean);
+        const configuredModules = derivedFormModules.length > 0
+          ? derivedFormModules
+          : (Array.isArray(rawAnswers.__pipeline_modules) ? rawAnswers.__pipeline_modules : []);
+        const hasSelfieModule = configuredModules.some(m => String(m).toUpperCase().includes('FACE'));
+
+        const storedProofs = Array.isArray(rawAnswers.__uploaded_proofs) ? rawAnswers.__uploaded_proofs : [];
+        const uploadedProofs = [...storedProofs];
+        if (uploadedProofs.length === 0) {
+          if (s.extracted_face_url) {
+            uploadedProofs.push({
+              id: `doc-${idx}`,
+              kind: 'module_document',
+              label: `${(s.document_type || 'ID').toUpperCase()} Document`,
+              fileName: 'document_photo',
+              mimeType: 'image/jpeg',
+              dataUrl: s.extracted_face_url
+            });
+          }
+          if (s.live_holder_face_url) {
+            uploadedProofs.push({
+              id: `selfie-${idx}`,
+              kind: 'module_selfie',
+              label: 'Live Webcam Selfie',
+              fileName: 'live_selfie',
+              mimeType: 'image/jpeg',
+              dataUrl: s.live_holder_face_url
+            });
+          }
         }
 
-        // 5. Populate manual review queue with items requiring review
-        const reviewItems = applicantRecords.filter(r => 
-          r.overall_status === 'MANUAL_REVIEW' || 
-          r.overall_status === 'NEEDS_REVIEW' || 
-          (!r.face_match_verified && r.overall_status !== 'SUCCESS' && r.overall_status !== 'APPROVED')
-        );
+        const primaryDocProof = uploadedProofs.find(p => p.kind !== 'module_selfie' && p.dataUrl && (!p.mimeType || p.mimeType.startsWith('image/'))) || null;
+        const primarySelfieProof = uploadedProofs.find(p => p.kind === 'module_selfie' && p.dataUrl) || null;
 
-        if (reviewItems.length > 0) {
-          setReviewQueue(reviewItems.map(r => {
-            const pId = r.metadata?.pipelineId || 
-                        (r.session_id && r.session_id.startsWith('emp_') ? r.session_id.split('_')[1] : null) ||
-                        (r.session_id && r.session_id.includes('FLOW-') ? ('FLOW-' + r.session_id.split('FLOW-')[1].split('_')[0]) : null) ||
-                        '';
-            return {
-              id: r.session_id ? `APP-${r.session_id.substr(0, 6).toUpperCase()}` : `APP-${r.id}`,
-              session_id: r.session_id,
-              pipeline_id: pId,
-              user: r.extracted_name || (r.metadata?.answers && (r.metadata.answers['Full Legal Name'] || r.metadata.answers['Name'] || r.metadata.answers['Work Email Address'])) || r.id_number || 'Applicant',
-              id_number: r.id_number || (r.metadata?.answers ? (r.metadata.answers['Full Legal Name'] || r.metadata.answers['Name'] || 'Pending AI') : 'Pending AI'),
-              doc_type: (r.document_type || r.metadata?.document_type || 'ID').toUpperCase(),
-              date: r.created_at ? new Date(r.created_at).toISOString().split('T')[0] : 'Today',
-              reason: r.overall_status === 'MANUAL_REVIEW' ? 'Ready for Local AI Verification' : 'Biometric / OCR Verification Incomplete',
-              status: 'NEEDS_REVIEW',
-              extracted_face_url: r.extracted_face_url || r.metadata?.document_image || null,
-              live_holder_face_url: r.live_holder_face_url || r.metadata?.selfie_image || null,
-              answers: r.metadata?.answers || {},
-              pipeline_results: r.metadata?.pipeline_results || r.metadata?.ai_results || null,
-              rawRow: r
-            };
-          }));
-        }
+        return {
+          id: s.session_id ? `APP-${s.session_id.substr(0, 6).toUpperCase()}` : `APP-00${idx + 1}`,
+          form_id: s.form_id,
+          session_id: s.session_id,
+          pipeline_id: pId,
+          form_title: resolvedFormTitle,
+          user: s.applicant_name || (cleanAnswers['Full Legal Name'] || cleanAnswers['Name'] || cleanAnswers['Work Email Address']) || s.id_number || `Applicant-${idx + 1}`,
+          email: s.applicant_email || (cleanAnswers['Work Email Address'] || cleanAnswers['Email']) || null,
+          dob: s.dob || (cleanAnswers['Date of Birth'] || cleanAnswers['DOB']) || null,
+          id_number: s.id_number || ((s.extracted_face_url || primaryDocProof?.dataUrl) ? 'Pending AI' : '—'),
+          doc_type: (s.document_type || 'FORM').toUpperCase(),
+          date: s.created_at ? new Date(s.created_at).toLocaleDateString() : 'Recently',
+          status: isMatched ? 'APPROVED' : (isFailed ? 'REJECTED' : (s.overall_status === 'MANUAL_REVIEW' ? 'NEEDS_REVIEW' : 'PENDING')),
+          matched: isMatched,
+          answers: cleanAnswers,
+          uploaded_proofs: uploadedProofs,
+          configured_modules: configuredModules,
+          has_selfie_module: hasSelfieModule,
+          extracted_face_url: s.extracted_face_url || primaryDocProof?.dataUrl || null,
+          live_holder_face_url: s.live_holder_face_url || primarySelfieProof?.dataUrl || null,
+          pipeline_results: s.ai_results || null,
+          reason: s.overall_status === 'MANUAL_REVIEW' ? 'Ready for Local AI Verification' : 'Awaiting Local AI / Manual Verification',
+          rawRow: {
+            ...s,
+            metadata: {
+              pid: s.pid,
+              pipelineId: s.pid,
+              answers: cleanAnswers,
+              uploaded_proofs: uploadedProofs,
+              pipeline_modules: configuredModules,
+              ai_results: s.ai_results || null,
+              form_title: resolvedFormTitle
+            }
+          }
+        };
+      });
 
-        // 6. Live Supabase database stats
-        setStats(prev => ({
-          pipelines_built: Math.max(pipelineRecords.length, prev.pipelines_built, DEFAULT_PREBUILT_PIPELINES.length),
-          links_generated: Math.max(pipelineRecords.filter(p => (p.metadata?.status === 'published' || p.overall_status === 'SUCCESS')).length, prev.links_generated),
-          verifications_completed: applicantRecords.filter(r => r.overall_status === 'SUCCESS' || r.overall_status === 'APPROVED' || r.face_match_verified).length
-        }));
-      }
+      setRawSupabaseRows(submissionRows);
+      setRecentVerifications(mappedVers);
+
+      // 3. Populate Manual Review Queue strictly from unapproved `public.form_submissions`
+      const reviewItems = mappedVers.filter(v => v.status !== 'APPROVED' && v.status !== 'REJECTED');
+      setReviewQueue(reviewItems);
+
+      // 4. Exact live KPI counts from Supabase
+      setStats({
+        pipelines_built: normalizedForms.length,
+        links_generated: normalizedForms.filter(p => p.status === 'published').length,
+        verifications_completed: mappedVers.filter(v => v.status === 'APPROVED').length
+      });
     } catch (err) {
       console.warn("Supabase live fetch error:", err);
+    } finally {
+      setRefreshingData(false);
     }
   };
 
@@ -870,6 +828,10 @@ export default function App() {
     }
     cleanOrigin = cleanOrigin.replace(/\/+$/, '');
 
+    const effectiveApiBase = (typeof window !== 'undefined' && window.location && window.location.protocol === 'https:' && API_BASE_URL.startsWith('http://localhost'))
+      ? (cleanOrigin || API_BASE_URL)
+      : (API_BASE_URL || cleanOrigin);
+
     let applicantToken = '';
     try {
       const { data: sessionData } = await supabase.auth.getSession();
@@ -877,9 +839,6 @@ export default function App() {
       if (sessionData?.session?.access_token) {
         headers['Authorization'] = `Bearer ${sessionData.session.access_token}`;
       }
-      const effectiveApiBase = (typeof window !== 'undefined' && window.location && window.location.protocol === 'https:' && API_BASE_URL.startsWith('http://localhost'))
-        ? (cleanOrigin || API_BASE_URL)
-        : (API_BASE_URL || cleanOrigin);
 
       const tokResp = await fetch(`${effectiveApiBase}/api/v1/auth/applicant_session`, {
         method: 'POST',
@@ -906,10 +865,13 @@ export default function App() {
     const pages = partitionFlowBlocks(flowBlocks);
     const questionsList = flowBlocks.filter(b => b.kind === 'question');
     const modulesList = flowBlocks.filter(b => b.kind === 'module').map(m => m.name);
+    const existingPipe = savedPipelines.find(p => p.pid === pid);
+    const preservedStatus = existingPipe?.status || 'draft';
 
     const newPipelineObj = {
       pid: pid,
       name: formTitle || `Pipeline (${modulesList.join(', ')})`,
+      form_title: formTitle || `Pipeline (${modulesList.join(', ')})`,
       description: formDescription,
       flowBlocks: flowBlocks,
       pages: pages,
@@ -917,8 +879,8 @@ export default function App() {
       modules: modulesList,
       flowParams: flowParams,
       link: link,
-      status: 'draft',
-      created_at: new Date().toISOString().split('T')[0],
+      status: preservedStatus,
+      created_at: existingPipe?.created_at || new Date().toISOString().split('T')[0],
       themeColor: '#008080',
     };
 
@@ -935,34 +897,47 @@ export default function App() {
       }
     } catch (e) {}
 
-    // Persist form creation to Supabase database
+    // Cache pipeline on backend for cross-origin applicant runner access
     try {
-      const { error: sbErr } = await supabase.from('verifications').upsert({
-        session_id: `pipeline_${pid}`,
-        document_type: 'FORM_PIPELINE',
-        extracted_name: formTitle || 'Untitled form',
-        overall_status: 'PENDING',
-        metadata: {
-          ...newPipelineObj,
-          type: 'FORM_PIPELINE'
-        }
-      }, { onConflict: 'session_id' });
-      if (sbErr) console.warn("Supabase upsert warning:", sbErr.message);
-    } catch (sbErr) {
-      console.warn("Could not save pipeline to Supabase:", sbErr);
+      fetch(`${effectiveApiBase}/api/v1/pipeline/${pid}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(newPipelineObj)
+      }).catch(() => {});
+    } catch (e) {}
+
+    // Persist form creation to authoritative `public.forms` table
+    try {
+      const { data: savedFormRows, error: formErr } = await supabase.from('forms').upsert({
+        pid: pid,
+        title: formTitle || 'Untitled form',
+        description: formDescription || '',
+        flow_params: flowParams,
+        fields: questionsList,
+        flow_blocks: flowBlocks,
+        pages: pages,
+        modules: modulesList,
+        share_link: link,
+        status: preservedStatus,
+        theme_color: '#008080',
+        updated_at: new Date().toISOString()
+      }, { onConflict: 'pid' }).select('id');
+      if (formErr) {
+        console.warn("Supabase forms upsert warning:", formErr.message);
+        showActionToast(`⚠️ Could not save form to database: ${formErr.message}`);
+      }
+      if (savedFormRows && savedFormRows[0]?.id) {
+        newPipelineObj.id = savedFormRows[0].id;
+      }
+    } catch (fErr) {
+      console.warn("Could not save form to Supabase forms table:", fErr);
     }
 
     setSavedPipelines(prev => {
       const exists = prev.some(p => p.pid === pid);
-      const updated = exists
+      return exists
         ? prev.map(p => p.pid === pid ? { ...newPipelineObj, status: p.status || 'draft' } : p)
         : [newPipelineObj, ...prev];
-      try {
-        if (typeof window !== 'undefined' && window.localStorage) {
-          localStorage.setItem('verifyyy_saved_pipelines', JSON.stringify(updated));
-        }
-      } catch (e) {}
-      return updated;
     });
 
     setStats(prev => {
@@ -997,18 +972,26 @@ export default function App() {
     setAiError(null);
 
     try {
-      const docImg = selectedReview.extracted_face_url || selectedReview.rawRow?.metadata?.document_image;
-      const selfieImg = selectedReview.live_holder_face_url || selectedReview.rawRow?.metadata?.selfie_image;
+      const imageProofFallback = (selectedReview.uploaded_proofs || []).find(
+        p => p.kind !== 'module_selfie' && p.dataUrl && (!p.mimeType || p.mimeType.startsWith('image/'))
+      )?.dataUrl;
+      const docImg = selectedReview.extracted_face_url || imageProofFallback || selectedReview.rawRow?.metadata?.document_image;
+      const selfieProofFallback = (selectedReview.uploaded_proofs || []).find(
+        p => p.kind === 'module_selfie' && p.dataUrl
+      )?.dataUrl;
+      const selfieImg = selectedReview.live_holder_face_url || selfieProofFallback || selectedReview.rawRow?.metadata?.selfie_image;
 
       if (!docImg) {
-        throw new Error("No attached document image found for this applicant.");
+        throw new Error("No attached image proof found for OCR inspection.");
       }
 
       // Convert docImg (Data URL or HTTP URL) to Blob
       let blob;
+      let fileExt = 'jpg';
       if (docImg.startsWith('data:')) {
         const arr = docImg.split(',');
         const mime = (arr[0].match(/:(.*?);/) || [])[1] || 'image/jpeg';
+        if (mime.includes('png')) fileExt = 'png';
         const bstr = atob(arr[1]);
         let n = bstr.length;
         const u8arr = new Uint8Array(n);
@@ -1019,16 +1002,27 @@ export default function App() {
       } else {
         const res = await fetch(docImg);
         blob = await res.blob();
+        if (blob?.type?.includes('png')) fileExt = 'png';
       }
 
-      const formData = new FormData();
-      formData.append('file', blob, 'doc_image.jpg');
-      const docTypeHint = (selectedReview.doc_type || 'PAN').includes('AADHAAR') ? 'AADHAAR' : 'PAN';
-      formData.append('document_type', docTypeHint);
+      const { data: sessionData } = await supabase.auth.getSession();
+      const accessToken = sessionData?.session?.access_token;
+      const authHeaders = accessToken ? { 'Authorization': `Bearer ${accessToken}` } : {};
 
-      // Call local OCR engine on port 5001
-      const ocrResp = await fetch('http://localhost:5001/api/v1/ocr', {
+      const formData = new FormData();
+      formData.append('file', blob, `doc_image.${fileExt}`);
+      const upperDoc = String(selectedReview.doc_type || '').toUpperCase();
+      if (['AADHAAR', 'PAN', 'DL', 'VOTER_ID'].includes(upperDoc)) {
+        formData.append('document_type', upperDoc);
+      }
+      if (selectedReview?.session_id) {
+        formData.append('submission_session_id', selectedReview.session_id);
+      }
+
+      // Call local AI OCR engine on port 5001
+      const ocrResp = await fetch(`${API_BASE_URL}/api/v1/ocr`, {
         method: 'POST',
+        headers: authHeaders,
         body: formData
       });
       const ocrData = await ocrResp.json();
@@ -1045,28 +1039,82 @@ export default function App() {
         const livePayload = {
           image: selfieImg,
           session_id: ocrData.session_id,
+          submission_session_id: selectedReview?.session_id || undefined,
           step1_face: extractedFaceFilename,
           skip_ocr: true
         };
-        const liveResp = await fetch('http://localhost:5001/api/v1/live_verify', {
+        const liveResp = await fetch(`${API_BASE_URL}/api/v1/live_verify`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
           body: JSON.stringify(livePayload)
         });
         faceMatchData = await liveResp.json();
+        if (!liveResp.ok) {
+          throw new Error(faceMatchData.error || faceMatchData.message || 'Local face match failed');
+        }
       }
 
-      const isVerified = faceMatchData ? (faceMatchData.face_match || (faceMatchData.step3_face_matches && faceMatchData.step3_face_matches[0]?.verified)) : true;
-      const matchScore = faceMatchData?.step3_face_matches?.[0]?.similarity_score || (isVerified ? 0.94 : 0.42);
+      const hasSelfieRun = Boolean(faceMatchData);
+      const isVerified = hasSelfieRun
+        ? Boolean(faceMatchData.face_match || (faceMatchData.step3_face_matches && faceMatchData.step3_face_matches[0]?.verified))
+        : null;
+      const matchScore = hasSelfieRun
+        ? (faceMatchData?.step3_face_matches?.[0]?.similarity_score || (isVerified ? 0.94 : 0.42))
+        : null;
 
-      setAiResult({
+      const livenessResult = hasSelfieRun ? Boolean(faceMatchData?.step41_complete ?? true) : null;
+      const detectedTypeLabel = fields.document_type || (['AADHAAR', 'PAN', 'DL', 'VOTER_ID'].includes(upperDoc) ? upperDoc : 'OCR_DOCUMENT');
+      const dbDocType = fields.document_type || (['AADHAAR', 'PAN', 'DL', 'VOTER_ID'].includes(upperDoc) ? upperDoc : null);
+      const resultObj = {
         ocrFields: fields,
-        docType: fields.document_type || docTypeHint,
+        rawText: Array.isArray(ocrData.raw_text) ? ocrData.raw_text : [],
+        ocrConfidence: ocrData.ocr_confidence ?? null,
+        docType: detectedTypeLabel,
         faceMatchVerified: isVerified,
-        similarityScore: `${Math.round(matchScore * 100)}%`,
-        livenessPassed: true,
-        extractedFaceUrl: ocrData.face_image_url ? `http://localhost:5001${ocrData.face_image_url}` : null
-      });
+        similarityScore: matchScore !== null ? `${Math.round(matchScore * 100)}%` : null,
+        livenessPassed: livenessResult,
+        extractedFaceUrl: ocrData.face_image_url ? `${API_BASE_URL}${ocrData.face_image_url}` : null
+      };
+      setAiResult(resultObj);
+
+      const extractedIdNum = fields.aadhaar_number || fields.pan_number || fields.id_number || fields.dl_number || null;
+      const applyUpdatedReview = (item) => (
+        item.session_id === selectedReview.session_id
+          ? {
+              ...item,
+              doc_type: String(dbDocType || item.doc_type || 'FORM').toUpperCase(),
+              id_number: extractedIdNum || item.id_number,
+              matched: hasSelfieRun ? Boolean(isVerified) : item.matched,
+              pipeline_results: resultObj
+            }
+          : item
+      );
+      setSelectedReview(prev => prev ? applyUpdatedReview(prev) : prev);
+      setReviewQueue(prev => prev.map(applyUpdatedReview));
+      setRecentVerifications(prev => prev.map(applyUpdatedReview));
+
+      // Persist AI extraction & biometric scores back to `public.form_submissions`
+      // Preserve null for biometric/liveness columns when this form has no live selfie step
+      if (selectedReview?.session_id) {
+        try {
+          const aiUpdatePayload = {
+            id_number: extractedIdNum || undefined,
+            ocr_confidence: ocrData.ocr_confidence ?? null,
+            face_match_verified: hasSelfieRun ? Boolean(isVerified) : null,
+            liveness_verified: livenessResult,
+            ai_results: resultObj,
+            processed_by: 'local-admin-ai',
+            processed_at: new Date().toISOString(),
+            updated_at: new Date().toISOString()
+          };
+          if (dbDocType) {
+            aiUpdatePayload.document_type = dbDocType;
+          }
+          await supabase.from('form_submissions').update(aiUpdatePayload).eq('session_id', selectedReview.session_id);
+        } catch (aiDbErr) {
+          console.warn("Could not save AI verification result to form_submissions:", aiDbErr);
+        }
+      }
 
     } catch (err) {
       console.error("Local AI Verification Error:", err);
@@ -1100,14 +1148,25 @@ export default function App() {
       }
     } catch (e) {}
 
-    // Persist review decision to Supabase
+    // Persist review decision directly to `public.form_submissions`
     try {
       if (target.session_id) {
-        await supabase.from('verifications').update({
-          overall_status: action === 'APPROVE' ? 'SUCCESS' : 'REJECTED',
-          face_match_verified: action === 'APPROVE',
+        const hasBiometricStep = Boolean(
+          target.has_selfie_module ||
+          target.live_holder_face_url ||
+          (target.pipeline_results && target.pipeline_results.faceMatchVerified !== null && target.pipeline_results.faceMatchVerified !== undefined)
+        );
+        const reviewPatch = {
+          overall_status: action === 'APPROVE' ? 'APPROVED' : 'REJECTED',
+          reviewed_by: currentUser?.id || null,
+          reviewed_at: new Date().toISOString(),
           updated_at: new Date().toISOString()
-        }).eq('session_id', target.session_id);
+        };
+        if (hasBiometricStep) {
+          reviewPatch.face_match_verified = action === 'APPROVE';
+        }
+        const { error: revErr } = await supabase.from('form_submissions').update(reviewPatch).eq('session_id', target.session_id);
+        if (revErr) console.warn("Could not update form_submissions review status:", revErr.message);
       }
     } catch (e) {
       console.warn("Could not update review status in Supabase:", e);
@@ -1151,6 +1210,8 @@ export default function App() {
   };
 
   const handleLoadTemplate = (moduleIds) => {
+    setCurrentPid(null);
+    setPublishStep('ready');
     const mods = moduleIds.map(id => {
       const m = availableModules.find(item => item.id === id);
       return m ? {
@@ -1162,6 +1223,9 @@ export default function App() {
         icon: m.id.includes('PAN') ? '🛡️' : m.id.includes('AADHAAR') ? '🆔' : m.id.includes('EYE') ? '👁️' : '👤'
       } : null;
     }).filter(Boolean);
+
+    setFormTitle(mods[0]?.name || 'Verification Form');
+    setFormDescription('Please provide your identity information and complete verification steps below.');
 
     const templateBlocks = [
       {
@@ -1180,9 +1244,18 @@ export default function App() {
         required: true,
         options: []
       },
+      {
+        id: `q-${Date.now()}-3`,
+        kind: 'question',
+        title: 'Date of Birth',
+        type: 'date',
+        required: true,
+        options: []
+      },
       ...mods
     ];
     setFlowBlocks(templateBlocks);
+    setActiveFieldId(templateBlocks[0].id);
     setActiveTab('builder');
   };
 
@@ -1230,24 +1303,32 @@ export default function App() {
   };
 
   const handleOpenManualReviewForPipeline = (p) => {
-    if (!p) return;
+    setPipelineDetailVisible(false);
+    if (!p) {
+      setReviewFolderFilter('all');
+      setReviewNotice('');
+      setActiveTab('review');
+      fetchSupabaseData();
+      return;
+    }
     const pid = p.pid;
-    const matches = recentVerifications.filter(v => {
-      return (
-        v.pipeline_id === pid ||
-        v.session_id?.includes(pid) ||
-        v.rawRow?.metadata?.pipelineId === pid ||
-        v.rawRow?.session_id?.includes(pid)
-      );
-    });
+    const matches = reviewQueue.filter(v => (
+      v.pipeline_id === pid ||
+      v.session_id?.includes(pid) ||
+      v.rawRow?.metadata?.pipelineId === pid ||
+      v.rawRow?.metadata?.pid === pid ||
+      (p.name && p.name !== 'Untitled form' && v.form_title === p.name)
+    ));
 
     if (matches.length > 0) {
-      const pending = matches.find(v => v.status === 'NEEDS_REVIEW' || v.status === 'PENDING' || v.status === 'MANUAL REVIEW');
-      setSelectedReview(pending || matches[0]);
-      setReviewModalVisible(true);
+      setReviewFolderFilter(pid);
+      setReviewNotice('');
     } else {
-      alert(`No candidate submissions received for "${p.name || p.pid}" yet.\n\nShare your form link with candidates to collect answers and verification documents for manual review.`);
+      setReviewFolderFilter('all');
+      setReviewNotice(`No submissions inside "${p.name || p.pid}" yet — showing all ${reviewQueue.length} pending verification(s) across your forms.`);
     }
+    setActiveTab('review');
+    fetchSupabaseData();
   };
 
   const exportSubmissionsToSheets = (pipeline, specificSubmissions) => {
@@ -1285,7 +1366,7 @@ export default function App() {
     targetSubs.forEach(s => {
       const answers = s.answers || s.rawRow?.metadata?.answers || {};
       Object.keys(answers).forEach(k => {
-        if (!questionKeySet.has(k)) {
+        if (!String(k).startsWith('__') && !questionKeySet.has(k)) {
           questionKeySet.add(k);
           questionKeys.push(k);
         }
@@ -1345,8 +1426,15 @@ export default function App() {
       const confidence = aiResults.similarityScore || (isMatched ? '95%' : (s.rawRow?.face_match_distance ? `${Math.round((1 - s.rawRow.face_match_distance) * 100)}%` : '—'));
       const liveness = aiResults.livenessPassed !== undefined ? (aiResults.livenessPassed ? 'PASSED' : 'FAILED') : (s.rawRow?.liveness_verified ? 'PASSED' : '—');
 
-      const docAttached = (s.extracted_face_url || s.rawRow?.metadata?.document_image || s.rawRow?.extracted_face_url) ? 'YES' : 'NO';
-      const selfieCaptured = (s.live_holder_face_url || s.rawRow?.metadata?.selfie_image || s.rawRow?.live_holder_face_url) ? 'YES' : 'NO';
+      const hasDocProof = Boolean(
+        s.extracted_face_url ||
+        s.rawRow?.metadata?.document_image ||
+        s.rawRow?.extracted_face_url ||
+        (s.uploaded_proofs && s.uploaded_proofs.some(p => p.kind !== 'module_selfie'))
+      );
+      const hasSelfieProof = Boolean(s.live_holder_face_url || s.rawRow?.metadata?.selfie_image || s.rawRow?.live_holder_face_url);
+      const docAttached = hasDocProof ? 'YES' : 'NO';
+      const selfieCaptured = hasSelfieProof ? 'YES' : (s.has_selfie_module ? 'NO' : 'N/A');
 
       const questionValues = questionKeys.map(k => answers[k] ?? '');
 
@@ -1385,6 +1473,7 @@ export default function App() {
       link.click();
       document.body.removeChild(link);
       setTimeout(() => URL.revokeObjectURL(url), 500);
+      showActionToast(`📊 Exported ${targetSubs.length} submission(s) for "${pipeline.name || pipeline.pid}".`);
     } catch (e) {
       console.error('Export CSV error:', e);
       alert('Could not trigger download: ' + e.message);
@@ -1392,23 +1481,45 @@ export default function App() {
   };
 
   const handleDeletePipeline = async (pidToDelete) => {
-    setSavedPipelines(prev => {
-      const updated = prev.filter(item => item.pid !== pidToDelete);
-      try {
-        if (typeof window !== 'undefined' && window.localStorage) {
-          localStorage.setItem('verifyyy_saved_pipelines', JSON.stringify(updated));
-        }
-      } catch (e) {}
-      return updated;
-    });
+    if (!pidToDelete) return;
     setActiveMenuPid(null);
 
-    // Delete pipeline form from Supabase
+    // 1. Delete from authoritative `public.forms` table (cascades to `public.form_submissions`)
     try {
-      await supabase.from('verifications').delete().eq('session_id', `pipeline_${pidToDelete}`);
+      const { error: formsDelErr } = await supabase.from('forms').delete().eq('pid', pidToDelete);
+      if (formsDelErr) {
+        showActionToast(`⚠️ Delete failed: ${formsDelErr.message}`);
+        return;
+      }
     } catch (e) {
-      console.warn("Could not delete pipeline from Supabase:", e);
+      showActionToast(`⚠️ Delete failed: ${e.message || 'Network error'}`);
+      return;
     }
+
+    // 2. Remove cached config from localStorage & backend cache
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        localStorage.removeItem(`verifyyy_form_data_${pidToDelete}`);
+      }
+    } catch (e) {}
+
+    try {
+      const apiBase = API_BASE_URL || 'http://localhost:5001';
+      fetch(`${apiBase}/api/v1/pipeline/${encodeURIComponent(pidToDelete)}`, { method: 'DELETE' }).catch(() => {});
+    } catch (e) {}
+
+    // 3. Synchronize UI state with database
+    setSavedPipelines(prev => prev.filter(item => item.pid !== pidToDelete));
+    setRecentVerifications(prev => prev.filter(v => v.pipeline_id !== pidToDelete && v.pid !== pidToDelete));
+    setReviewQueue(prev => prev.filter(v => v.pipeline_id !== pidToDelete));
+    if (selectedPipeline?.pid === pidToDelete) {
+      setSelectedPipeline(null);
+      setPipelineDetailVisible(false);
+    }
+    if (currentPid === pidToDelete) {
+      setCurrentPid(null);
+    }
+    showActionToast(`🗑️ Deleted pipeline #${pidToDelete} permanently.`);
   };
 
   const formatFormDate = (raw) => {
@@ -1426,11 +1537,14 @@ export default function App() {
     const pid = p.pid;
     return recentVerifications.filter(v => {
       return (
+        (p.id && v.form_id === p.id) ||
         v.pipeline_id === pid ||
         v.pid === pid ||
+        (v.session_id && pid && v.session_id.includes(pid)) ||
+        (v.rawRow?.metadata?.pipelineId === pid) ||
         (v.rawRow?.metadata?.pipeline_id === pid) ||
         (v.rawRow?.metadata?.pid === pid) ||
-        (v.rawRow?.metadata?.form_title && v.rawRow.metadata.form_title === p.name)
+        (p.name && p.name !== 'Untitled form' && v.rawRow?.metadata?.form_title && v.rawRow.metadata.form_title === p.name)
       );
     });
   };
@@ -1478,6 +1592,15 @@ export default function App() {
           </View>
 
           <View style={styles.zdHeaderActionGroup}>
+            <TouchableOpacity
+              style={styles.zdSecondaryActionBtn}
+              onPress={fetchSupabaseData}
+            >
+              <Text style={styles.zdSecondaryActionBtnText}>
+                {refreshingData ? 'Syncing...' : 'Refresh ⟳'}
+              </Text>
+            </TouchableOpacity>
+
             <TouchableOpacity
               style={styles.zdSecondaryActionBtn}
               onPress={() => setActiveTab('links')}
@@ -1651,12 +1774,12 @@ export default function App() {
                 return (
                   <View 
                     key={p.pid || idx} 
-                    style={[styles.zdEnterpriseCard, isMenuOpen && { zIndex: 9999 }]}
+                    style={[styles.zdEnterpriseCard, isMenuOpen && { zIndex: 100001 }]}
                   >
                     {/* Top Status Stripe */}
                     <View style={[styles.zdCardStripe, { backgroundColor: isLive ? '#008080' : '#f59e0b' }]} />
 
-                    <View style={styles.zdCardInner}>
+                    <View style={[styles.zdCardInner, isMenuOpen && { zIndex: 100001 }]}>
                       {/* Top Header: Title + Status Pill */}
                       <View style={styles.zdCardTopRow}>
                         <View style={{ flex: 1, minWidth: 0, paddingRight: 8 }}>
@@ -1830,7 +1953,7 @@ export default function App() {
                 return (
                   <View 
                     key={p.pid || idx} 
-                    style={[styles.zdTableRow, isMenuOpen && { zIndex: 9999, elevation: 9999 }]}
+                    style={[styles.zdTableRow, isMenuOpen && { zIndex: 100001, elevation: 100001 }]}
                   >
                     {/* Left: Form Info */}
                     <TouchableOpacity
@@ -1879,7 +2002,7 @@ export default function App() {
                     </Text>
 
                     {/* Action Buttons + Dropdown */}
-                    <View style={{ flex: 2.6, flexDirection: 'row', justifyContent: 'flex-end', alignItems: 'center', gap: 8, position: 'relative' }}>
+                    <View style={{ flex: 2.6, flexDirection: 'row', justifyContent: 'flex-end', alignItems: 'center', gap: 8, position: 'relative', zIndex: isMenuOpen ? 100001 : 1 }}>
                       <TouchableOpacity
                         style={styles.zdListManageBtn}
                         onPress={() => { setSelectedPipeline(p); setPipelineDetailVisible(true); }}
@@ -2004,14 +2127,28 @@ export default function App() {
               <Text style={styles.zdEmptySub}>
                 {formSearchQuery
                   ? `No pipelines match your search "${formSearchQuery}". Try clearing the search.`
-                  : "You haven't created any verification pipelines yet. Choose a blueprint above or create a blank flow."}
+                  : "You haven't created any verification forms yet. Create a blank form or start from an identity template."}
               </Text>
-              <TouchableOpacity
-                style={styles.zdBtnPrimary}
-                onPress={handleCreateBlankForm}
-              >
-                <Text style={styles.zdBtnPrimaryText}>+ Create Verification Form</Text>
-              </TouchableOpacity>
+              <View style={{ flexDirection: 'row', gap: 10, flexWrap: 'wrap', justifyContent: 'center', marginTop: 8 }}>
+                <TouchableOpacity
+                  style={styles.zdPrimaryActionBtn}
+                  onPress={handleCreateBlankForm}
+                >
+                  <Text style={styles.zdPrimaryActionBtnText}>+ Create Verification Form</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={styles.zdSecondaryActionBtn}
+                  onPress={() => handleLoadTemplate(['AADHAAR_FACE'])}
+                >
+                  <Text style={styles.zdSecondaryActionBtnText}>🆔 Aadhaar Template</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={styles.zdSecondaryActionBtn}
+                  onPress={() => handleLoadTemplate(['PAN_FACE'])}
+                >
+                  <Text style={styles.zdSecondaryActionBtnText}>🛡️ PAN Template</Text>
+                </TouchableOpacity>
+              </View>
             </View>
           )}
         </View>
@@ -2138,6 +2275,55 @@ export default function App() {
           </View>
         </View>
 
+        {/* 1B. Form Folder Context Switcher (Keeps all edits & submissions inside the selected Form Folder) */}
+        <View style={{
+          backgroundColor: '#f8fafc',
+          borderRadius: 12,
+          padding: 12,
+          marginBottom: 16,
+          borderWidth: 1,
+          borderColor: '#e2e8f0'
+        }}>
+          <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, flexWrap: 'wrap', gap: 8 }}>
+            <Text style={{ fontSize: 12, fontWeight: '700', color: '#334155' }}>
+              📁 Active Form Folder: <Text style={{ color: '#008080' }}>{formTitle || 'Untitled form'}</Text> {currentPid ? `(#${currentPid})` : '(New Folder — Save to assign ID)'}
+            </Text>
+            <TouchableOpacity
+              style={{ backgroundColor: '#ffffff', borderWidth: 1, borderColor: '#cbd5e1', paddingHorizontal: 10, paddingVertical: 4, borderRadius: 6 }}
+              onPress={handleCreateBlankForm}
+            >
+              <Text style={{ fontSize: 11, fontWeight: '700', color: '#008080' }}>+ New Form Folder</Text>
+            </TouchableOpacity>
+          </View>
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8, paddingVertical: 2 }}>
+            {savedPipelines.map((sp) => {
+              const isSelected = currentPid === sp.pid;
+              const folderCount = getSubmissionsForPipeline(sp).length;
+              return (
+                <TouchableOpacity
+                  key={sp.pid}
+                  onPress={() => handleEditPipeline(sp)}
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 6,
+                    paddingHorizontal: 10,
+                    paddingVertical: 5,
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    backgroundColor: isSelected ? '#008080' : '#ffffff',
+                    borderColor: isSelected ? '#008080' : '#cbd5e1'
+                  }}
+                >
+                  <Text style={{ fontSize: 11, fontWeight: '700', color: isSelected ? '#ffffff' : '#334155' }}>
+                    📁 {sp.name || sp.pid} ({folderCount})
+                  </Text>
+                </TouchableOpacity>
+              );
+            })}
+          </ScrollView>
+        </View>
+
         {/* 2. Form Settings Header Card */}
         <View style={{
           backgroundColor: '#ffffff',
@@ -2150,6 +2336,9 @@ export default function App() {
         }}>
           <View style={{ height: 6, backgroundColor: '#008080', width: '100%' }} />
           <View style={{ padding: 24 }}>
+            <Text style={{ fontSize: 11, fontWeight: '700', color: '#008080', letterSpacing: 0.5, marginBottom: 6 }}>
+              FORM FOLDER HEADING (SUBMISSIONS ARE GROUPED UNDER THIS SECTION)
+            </Text>
             <TextInput
               style={{
                 fontSize: 24,
@@ -2958,44 +3147,150 @@ export default function App() {
   );
 
   // --- Render 4: Manual Review Queue ---
-  const renderReviewQueue = () => (
-    <View style={styles.card}>
-      <Text style={styles.cardTitle}>Manual Human Review Queue</Text>
-      <Text style={{color: COLORS.textMuted, marginBottom: 24}}>
-        Applicants with unmatched face vectors or low confidence are automatically held here for admin manual review.
-      </Text>
+  const renderReviewQueue = () => {
+    const filteredQueue = reviewQueue.filter((item) => {
+      if (reviewFolderFilter === 'all') return true;
+      const targetPipe = savedPipelines.find(p => p.pid === reviewFolderFilter);
+      return (
+        item.pipeline_id === reviewFolderFilter ||
+        item.session_id?.includes(reviewFolderFilter) ||
+        item.rawRow?.metadata?.pipelineId === reviewFolderFilter ||
+        item.rawRow?.metadata?.pid === reviewFolderFilter ||
+        (targetPipe?.name && targetPipe.name !== 'Untitled form' && item.form_title === targetPipe.name)
+      );
+    });
 
-      <View style={styles.tableHeader}>
-        <Text style={[styles.tableCol, { flex: 1 }]}>Application ID</Text>
-        <Text style={[styles.tableCol, { flex: 2 }]}>User / Name</Text>
-        <Text style={[styles.tableCol, { flex: 1.5 }]}>ID / Document #</Text>
-        <Text style={[styles.tableCol, { flex: 1 }]}>Status</Text>
-        <Text style={[styles.tableCol, { flex: 1 }]}>Action</Text>
-      </View>
-
-      {reviewQueue.map((item, idx) => (
-        <View style={styles.tableRow} key={idx}>
-          <Text style={[styles.tableCell, { flex: 1, fontWeight: '700', fontFamily: 'monospace' }]}>{item.id}</Text>
-          <Text style={[styles.tableCell, { flex: 2 }]}>{item.user}</Text>
-          <Text style={[styles.tableCell, { flex: 1.5, color: COLORS.primary, fontFamily: 'monospace' }]}>{item.id_number || 'N/A'}</Text>
-          <View style={styles.statusBadge('NEEDS_REVIEW')}>
-            <Text style={styles.statusText('NEEDS_REVIEW')}>NEEDS REVIEW</Text>
+    return (
+      <View style={styles.card}>
+        <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, flexWrap: 'wrap', gap: 10 }}>
+          <View>
+            <Text style={styles.cardTitle}>Manual Human Review Queue</Text>
+            <Text style={{color: COLORS.textMuted}}>
+              Applicants awaiting OCR &amp; face match review ({reviewQueue.length} total in Supabase).
+            </Text>
           </View>
-          <View style={{flex: 1, alignItems: 'flex-end'}}>
-            <TouchableOpacity style={styles.btnSmall} onPress={() => { setSelectedReview(item); setReviewModalVisible(true); }}>
-              <Text style={styles.btnSmallText}>Review Face Match 🔍</Text>
+          <TouchableOpacity
+            style={[styles.btnSmall, { backgroundColor: '#f8fafc', borderWidth: 1, borderColor: '#cbd5e1', paddingHorizontal: 12, paddingVertical: 8 }]}
+            onPress={fetchSupabaseData}
+          >
+            <Text style={[styles.btnSmallText, { color: '#0f172a', fontWeight: '700' }]}>
+              {refreshingData ? 'Syncing...' : '⟳ Refresh Queue'}
+            </Text>
+          </TouchableOpacity>
+        </View>
+
+        {reviewNotice ? (
+          <View style={{ backgroundColor: '#fffbeb', borderWidth: 1, borderColor: '#fde68a', borderRadius: 8, padding: 10, marginVertical: 10, flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+            <Text style={{ fontSize: 12, color: '#92400e', fontWeight: '600', flex: 1 }}>{reviewNotice}</Text>
+            <TouchableOpacity onPress={() => setReviewNotice('')} style={{ paddingHorizontal: 8 }}>
+              <Text style={{ fontSize: 12, color: '#92400e', fontWeight: '700' }}>✕</Text>
             </TouchableOpacity>
           </View>
-        </View>
-      ))}
+        ) : null}
 
-      {reviewQueue.length === 0 && (
-        <Text style={{textAlign: 'center', marginVertical: 30, color: COLORS.success, fontWeight: '700'}}>
-          ✅ Manual review queue is clear! All applicants passed automated verification.
-        </Text>
-      )}
-    </View>
-  );
+        {/* Form Folder Filter Bar */}
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginVertical: 14 }} contentContainerStyle={{ gap: 8 }}>
+          <TouchableOpacity
+            onPress={() => { setReviewFolderFilter('all'); setReviewNotice(''); }}
+            style={{
+              paddingHorizontal: 12,
+              paddingVertical: 6,
+              borderRadius: 20,
+              borderWidth: 1,
+              backgroundColor: reviewFolderFilter === 'all' ? '#008080' : '#ffffff',
+              borderColor: reviewFolderFilter === 'all' ? '#008080' : '#cbd5e1'
+            }}
+          >
+            <Text style={{ fontSize: 12, fontWeight: '700', color: reviewFolderFilter === 'all' ? '#ffffff' : '#334155' }}>
+              All Folders ({reviewQueue.length})
+            </Text>
+          </TouchableOpacity>
+          {savedPipelines.map((sp) => {
+            const count = reviewQueue.filter(item => (
+              item.pipeline_id === sp.pid ||
+              item.session_id?.includes(sp.pid) ||
+              (sp.name && sp.name !== 'Untitled form' && item.form_title === sp.name)
+            )).length;
+            const active = reviewFolderFilter === sp.pid;
+            return (
+              <TouchableOpacity
+                key={sp.pid}
+                onPress={() => { setReviewFolderFilter(sp.pid); setReviewNotice(''); }}
+                style={{
+                  paddingHorizontal: 12,
+                  paddingVertical: 6,
+                  borderRadius: 20,
+                  borderWidth: 1,
+                  backgroundColor: active ? '#008080' : '#ffffff',
+                  borderColor: active ? '#008080' : '#cbd5e1'
+                }}
+              >
+                <Text style={{ fontSize: 12, fontWeight: '700', color: active ? '#ffffff' : '#334155' }}>
+                  📁 {sp.name || sp.pid} ({count})
+                </Text>
+              </TouchableOpacity>
+            );
+          })}
+        </ScrollView>
+
+        <View style={styles.tableHeader}>
+          <Text style={[styles.tableCol, { flex: 1.2 }]}>Application ID &amp; Folder</Text>
+          <Text style={[styles.tableCol, { flex: 1.8 }]}>User / Name</Text>
+          <Text style={[styles.tableCol, { flex: 1.4 }]}>ID / Document #</Text>
+          <Text style={[styles.tableCol, { flex: 1 }]}>Status</Text>
+          <Text style={[styles.tableCol, { flex: 1.1, textAlign: 'right' }]}>Action</Text>
+        </View>
+
+        {refreshingData && filteredQueue.length === 0 ? (
+          <View style={{ padding: 30, alignItems: 'center', gap: 10 }}>
+            <ActivityIndicator size="small" color="#008080" />
+            <Text style={{ color: '#64748b', fontWeight: '600' }}>Fetching verification submissions from Supabase...</Text>
+          </View>
+        ) : filteredQueue.length > 0 ? (
+          filteredQueue.map((item, idx) => (
+            <View style={styles.tableRow} key={item.session_id || idx}>
+              <View style={{ flex: 1.2 }}>
+                <Text style={[styles.tableCell, { fontWeight: '700', fontFamily: 'monospace' }]}>{item.id}</Text>
+                <Text style={{ fontSize: 10, color: '#008080', fontWeight: '700', marginTop: 2 }} numberOfLines={1}>
+                  📁 {item.form_title || item.pipeline_id || 'Direct Form'}
+                </Text>
+              </View>
+              <Text style={[styles.tableCell, { flex: 1.8 }]}>{item.user}</Text>
+              <Text style={[styles.tableCell, { flex: 1.4, color: COLORS.primary, fontFamily: 'monospace' }]}>{item.id_number || 'Pending AI'}</Text>
+              <View style={{ flex: 1 }}>
+                <View style={styles.statusBadge('NEEDS_REVIEW')}>
+                  <Text style={styles.statusText('NEEDS_REVIEW')}>NEEDS REVIEW</Text>
+                </View>
+              </View>
+              <View style={{flex: 1.1, alignItems: 'flex-end'}}>
+                <TouchableOpacity style={styles.btnSmall} onPress={() => { setSelectedReview(item); setAiResult(item?.pipeline_results || null); setAiError(null); setReviewModalVisible(true); }}>
+                  <Text style={styles.btnSmallText}>Review Face Match 🔍</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          ))
+        ) : (
+          <View style={{ alignItems: 'center', marginVertical: 28, gap: 10 }}>
+            <Text style={{ textAlign: 'center', color: reviewFolderFilter === 'all' ? COLORS.success : '#64748b', fontWeight: '700' }}>
+              {reviewFolderFilter === 'all'
+                ? '✅ Manual review queue is clear! All applicants passed automated verification.'
+                : '📭 No pending submissions inside this form folder yet.'}
+            </Text>
+            {reviewFolderFilter !== 'all' && reviewQueue.length > 0 && (
+              <TouchableOpacity
+                style={[styles.btnSmall, { backgroundColor: '#008080', paddingHorizontal: 14, paddingVertical: 8 }]}
+                onPress={() => setReviewFolderFilter('all')}
+              >
+                <Text style={[styles.btnSmallText, { color: '#ffffff' }]}>
+                  Show All Pending Reviews ({reviewQueue.length})
+                </Text>
+              </TouchableOpacity>
+            )}
+          </View>
+        )}
+      </View>
+    );
+  };
 
   if (!isAuthenticated) {
     return (
@@ -3061,7 +3356,7 @@ export default function App() {
           </TouchableOpacity>
 
           <TouchableOpacity
-            onPress={() => setActiveTab('review')}
+            onPress={() => { setReviewFolderFilter('all'); setReviewNotice(''); setActiveTab('review'); }}
             style={[styles.navSegmentTab, activeTab === 'review' && styles.navSegmentTabActive]}
           >
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
@@ -3116,6 +3411,26 @@ export default function App() {
           </TouchableOpacity>
         </View>
       </View>
+
+      {actionToast ? (
+        <View style={{
+          backgroundColor: '#0f172a',
+          paddingHorizontal: 18,
+          paddingVertical: 10,
+          alignSelf: 'center',
+          borderRadius: 10,
+          marginTop: 10,
+          flexDirection: 'row',
+          alignItems: 'center',
+          gap: 10,
+          zIndex: 99999
+        }}>
+          <Text style={{ color: '#ffffff', fontSize: 13, fontWeight: '700' }}>{actionToast}</Text>
+          <TouchableOpacity onPress={() => setActionToast('')}>
+            <Text style={{ color: '#94a3b8', fontSize: 12, fontWeight: '700' }}>✕</Text>
+          </TouchableOpacity>
+        </View>
+      ) : null}
 
       <ScrollView contentContainerStyle={activeTab === 'dashboard' ? styles.gfDashboardScroll : styles.scrollContent}>
           {activeTab === 'dashboard' && renderDashboard()}
@@ -3364,6 +3679,24 @@ export default function App() {
                             <Text style={{ fontSize: 14, fontWeight: '700', color: '#1e293b' }}>
                               👥 Submissions Received via Link ({formSubmissions.length})
                             </Text>
+                            <TouchableOpacity
+                              style={{
+                                flexDirection: 'row',
+                                alignItems: 'center',
+                                gap: 4,
+                                backgroundColor: '#f8fafc',
+                                borderColor: '#cbd5e1',
+                                borderWidth: 1,
+                                paddingHorizontal: 8,
+                                paddingVertical: 3,
+                                borderRadius: 6
+                              }}
+                              onPress={fetchSupabaseData}
+                            >
+                              <Text style={{ fontSize: 11, fontWeight: '700', color: '#334155' }}>
+                                {refreshingData ? 'Syncing...' : '⟳ Refresh'}
+                              </Text>
+                            </TouchableOpacity>
                             {formSubmissions.length > 0 && (
                               <TouchableOpacity
                                 style={{
@@ -3453,6 +3786,8 @@ export default function App() {
                                       style={[styles.btnSmall, { backgroundColor: '#008080' }]}
                                       onPress={() => {
                                         setSelectedReview(v);
+                                        setAiResult(v?.pipeline_results || null);
+                                        setAiError(null);
                                         setReviewModalVisible(true);
                                       }}
                                     >
@@ -3486,93 +3821,215 @@ export default function App() {
                   <Text style={{color: COLORS.primary, fontWeight: '700', marginBottom: 16}}>
                     Applicant: {selectedReview?.user} ({selectedReview?.id_number})
                   </Text>
-                  
-                  {/* Form Answers section */}
-                  {selectedReview?.answers && Object.keys(selectedReview.answers).length > 0 && (
-                    <View style={{backgroundColor: '#f8fafc', borderRadius: 8, padding: 12, marginBottom: 16, borderWidth: 1, borderColor: '#e2e8f0', width: '100%'}}>
-                      <Text style={{fontWeight: '700', color: '#334155', marginBottom: 8, fontSize: 13}}>📝 Submitted Form Answers:</Text>
-                      {Object.entries(selectedReview.answers).map(([q, a], qi) => (
-                        <View key={qi} style={{flexDirection: 'row', justifyContent: 'space-between', paddingVertical: 4, borderBottomWidth: 1, borderBottomColor: '#f1f5f9'}}>
-                          <Text style={{fontSize: 12, color: '#64748b', fontWeight: '600'}}>{q}:</Text>
-                          <Text style={{fontSize: 12, color: '#0f172a', fontWeight: '500'}}>{Array.isArray(a) ? a.join(', ') : (a || '—')}</Text>
-                        </View>
-                      ))}
-                    </View>
-                  )}
 
-                  {/* Document & Selfie Side-by-Side */}
-                  <View style={{flexDirection: width > 768 ? 'row' : 'column', gap: 16, width: '100%', marginBottom: 16}}>
-                      <View style={{flex: 1, borderWidth: 1, borderColor: COLORS.border, borderRadius: 12, padding: 12, alignItems: 'center'}}>
-                          <Text style={{fontWeight: '600', marginBottom: 8, color: COLORS.textMuted, fontSize: 13}}>Attached {selectedReview?.doc_type || 'ID'} Photo</Text>
-                          {selectedReview?.extracted_face_url ? (
-                            <SignedAssetImage file={selectedReview.extracted_face_url} style={{ width: 180, height: 130, borderRadius: 8 }} placeholderText="Document Photo" />
+                  <ScrollView style={{ width: '100%' }} contentContainerStyle={{ paddingBottom: 8 }}>
+                    {/* Form Answers section */}
+                    {selectedReview?.answers && Object.entries(selectedReview.answers).filter(([k]) => !String(k).startsWith('__')).length > 0 && (
+                      <View style={{backgroundColor: '#f8fafc', borderRadius: 8, padding: 12, marginBottom: 16, borderWidth: 1, borderColor: '#e2e8f0', width: '100%'}}>
+                        <Text style={{fontWeight: '700', color: '#334155', marginBottom: 8, fontSize: 13}}>📝 Submitted Form Answers:</Text>
+                        {Object.entries(selectedReview.answers).filter(([k]) => !String(k).startsWith('__')).map(([q, a], qi) => (
+                          <View key={qi} style={{flexDirection: 'row', justifyContent: 'space-between', paddingVertical: 4, borderBottomWidth: 1, borderBottomColor: '#f1f5f9'}}>
+                            <Text style={{fontSize: 12, color: '#64748b', fontWeight: '600'}}>{q}:</Text>
+                            <Text style={{fontSize: 12, color: '#0f172a', fontWeight: '500'}}>{Array.isArray(a) ? a.join(', ') : (a || '—')}</Text>
+                          </View>
+                        ))}
+                      </View>
+                    )}
+
+                    {/* Dynamic Uploaded Proofs Section (renders ONLY proofs actually uploaded or configured for this form) */}
+                    {(() => {
+                      const proofs = Array.isArray(selectedReview?.uploaded_proofs) ? selectedReview.uploaded_proofs : [];
+                      const hasExpectedSelfie = Boolean(selectedReview?.has_selfie_module);
+                      const hasSelfieProof = proofs.some(p => p.kind === 'module_selfie') || Boolean(selectedReview?.live_holder_face_url);
+                      const inspectableImageProof = Boolean(
+                        selectedReview?.extracted_face_url ||
+                        proofs.find(p => p.kind !== 'module_selfie' && p.dataUrl && (!p.mimeType || p.mimeType.startsWith('image/')))
+                      );
+
+                      const handleOpenProofFile = (proof) => {
+                        if (!proof?.dataUrl || typeof window === 'undefined') return;
+                        try {
+                          const link = document.createElement('a');
+                          link.href = proof.dataUrl;
+                          link.download = proof.fileName || 'uploaded_proof';
+                          link.target = '_blank';
+                          document.body.appendChild(link);
+                          link.click();
+                          document.body.removeChild(link);
+                        } catch (e) {
+                          window.open(proof.dataUrl, '_blank');
+                        }
+                      };
+
+                      return (
+                        <View style={{ width: '100%', marginBottom: 16 }}>
+                          <Text style={{fontWeight: '700', color: '#334155', marginBottom: 10, fontSize: 13}}>
+                            📎 Submitted Proofs & Attachments ({proofs.length})
+                          </Text>
+
+                          {proofs.length > 0 ? (
+                            <View style={{flexDirection: width > 768 ? 'row' : 'column', flexWrap: 'wrap', gap: 12, width: '100%'}}>
+                              {proofs.map((proof, pIdx) => {
+                                const refUrl = proof.dataUrl || '';
+                                const isImage = Boolean(
+                                  refUrl && (
+                                    proof.mimeType?.startsWith('image/') ||
+                                    refUrl.startsWith('data:image/') ||
+                                    (!proof.mimeType && !/\.pdf(\?|$)/i.test(proof.fileName || refUrl))
+                                  )
+                                );
+                                const kindLabel = proof.kind === 'module_selfie'
+                                  ? 'Live Selfie'
+                                  : (proof.kind === 'question_file' ? 'Uploaded Proof' : 'ID Document');
+                                return (
+                                  <View
+                                    key={proof.id || `proof-${pIdx}`}
+                                    style={{
+                                      flex: 1,
+                                      minWidth: width > 768 ? 220 : '100%',
+                                      borderWidth: 1,
+                                      borderColor: COLORS.border,
+                                      borderRadius: 12,
+                                      padding: 12,
+                                      alignItems: 'center',
+                                      backgroundColor: '#ffffff'
+                                    }}
+                                  >
+                                    <View style={{flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', width: '100%', marginBottom: 8, gap: 6}}>
+                                      <Text style={{fontWeight: '700', color: '#1e293b', fontSize: 13, flex: 1}} numberOfLines={1}>
+                                        {proof.label || `Proof ${pIdx + 1}`}
+                                      </Text>
+                                      <View style={{backgroundColor: '#f0fdfa', paddingHorizontal: 8, paddingVertical: 2, borderRadius: 10, borderWidth: 1, borderColor: '#ccfbf1'}}>
+                                        <Text style={{fontSize: 10, fontWeight: '700', color: COLORS.primary}}>{kindLabel}</Text>
+                                      </View>
+                                    </View>
+
+                                    {isImage && refUrl ? (
+                                      <SignedAssetImage file={refUrl} style={{ width: 200, height: 140, borderRadius: 8 }} placeholderText={proof.label || 'Uploaded Image'} />
+                                    ) : (
+                                      <View style={{width: '100%', minHeight: 110, backgroundColor: '#f8fafc', borderRadius: 8, borderWidth: 1, borderColor: '#e2e8f0', justifyContent: 'center', alignItems: 'center', padding: 12}}>
+                                        <Text style={{fontSize: 28, marginBottom: 6}}>📄</Text>
+                                        <Text style={{color: '#334155', fontSize: 12, fontWeight: '600', textAlign: 'center'}} numberOfLines={2}>
+                                          {proof.fileName || 'Attached File'}
+                                        </Text>
+                                        {proof.size ? (
+                                          <Text style={{color: '#64748b', fontSize: 11, marginTop: 2}}>
+                                            {Math.max(1, Math.round(proof.size / 1024))} KB
+                                          </Text>
+                                        ) : null}
+                                      </View>
+                                    )}
+
+                                    {proof.fileName ? (
+                                      <Text style={{fontSize: 11, color: '#64748b', marginTop: 6}} numberOfLines={1}>
+                                        {proof.fileName}
+                                      </Text>
+                                    ) : null}
+
+                                    {refUrl && Platform.OS === 'web' && (
+                                      <TouchableOpacity
+                                        style={{marginTop: 8, paddingHorizontal: 12, paddingVertical: 5, borderRadius: 6, backgroundColor: '#f1f5f9', borderWidth: 1, borderColor: '#cbd5e1'}}
+                                        onPress={() => handleOpenProofFile(proof)}
+                                      >
+                                        <Text style={{fontSize: 11, fontWeight: '600', color: '#0f172a'}}>Download / View Full Proof</Text>
+                                      </TouchableOpacity>
+                                    )}
+                                  </View>
+                                );
+                              })}
+                            </View>
                           ) : (
-                            <View style={{width: 180, height: 130, backgroundColor: '#e2e8f0', borderRadius: 8, justifyContent: 'center', alignItems: 'center'}}>
-                              <Text style={{color: '#94a3b8', fontSize: 12}}>Document Photo</Text>
+                            <View style={{backgroundColor: '#f8fafc', borderWidth: 1, borderColor: '#e2e8f0', borderRadius: 10, padding: 16, alignItems: 'center'}}>
+                              <Text style={{fontSize: 13, fontWeight: '600', color: '#475569'}}>
+                                No document or file proofs were attached for this submission.
+                              </Text>
                             </View>
                           )}
-                      </View>
-                      <View style={{flex: 1, borderWidth: 1, borderColor: COLORS.border, borderRadius: 12, padding: 12, alignItems: 'center'}}>
-                          <Text style={{fontWeight: '600', marginBottom: 8, color: COLORS.textMuted, fontSize: 13}}>Live Webcam Selfie</Text>
-                          {selectedReview?.live_holder_face_url ? (
-                            <SignedAssetImage file={selectedReview.live_holder_face_url} style={{ width: 180, height: 130, borderRadius: 8 }} placeholderText="Webcam Selfie" />
-                          ) : (
-                            <View style={{width: 180, height: 130, backgroundColor: '#e2e8f0', borderRadius: 8, justifyContent: 'center', alignItems: 'center'}}>
-                              <Text style={{color: '#94a3b8', fontSize: 12}}>Webcam Selfie</Text>
+
+                          {hasExpectedSelfie && !hasSelfieProof && (
+                            <View style={{marginTop: 10, padding: 10, borderRadius: 8, backgroundColor: '#fffbeb', borderWidth: 1, borderColor: '#fde68a'}}>
+                              <Text style={{fontSize: 12, color: '#92400e', fontWeight: '600'}}>
+                                ⚠️ Live selfie was configured in this pipeline, but no webcam capture was saved with this submission.
+                              </Text>
                             </View>
                           )}
+
+                          {/* Local AI Execution Button (only shown when an inspectable image proof was provided) */}
+                          {inspectableImageProof && (
+                            <View style={{width: '100%', marginTop: 14, alignItems: 'center'}}>
+                              <TouchableOpacity
+                                style={[styles.btn, { backgroundColor: isAiRunning ? '#9333ea' : '#008080', width: '100%', paddingVertical: 12, justifyContent: 'center', alignItems: 'center' }]}
+                                onPress={runLocalAiVerification}
+                                disabled={isAiRunning}
+                              >
+                                {isAiRunning ? (
+                                  <View style={{flexDirection: 'row', alignItems: 'center', gap: 8}}>
+                                    <ActivityIndicator size="small" color="#fff" />
+                                    <Text style={[styles.btnText, {fontWeight: '700'}]}>
+                                      {hasSelfieProof ? 'Running Local OCR & ArcFace Face Match...' : 'Running Local OCR Extraction...'}
+                                    </Text>
+                                  </View>
+                                ) : (
+                                  <Text style={[styles.btnText, {fontWeight: '700'}]}>
+                                    {hasSelfieProof ? '⚡ Run Local AI Verification (OCR & Face Match)' : '⚡ Run Local OCR Extraction'}
+                                  </Text>
+                                )}
+                              </TouchableOpacity>
+                            </View>
+                          )}
+                        </View>
+                      );
+                    })()}
+
+                    {/* AI Engine Results / Error Display */}
+                    {aiError && (
+                      <View style={{width: '100%', backgroundColor: '#fef2f2', borderColor: '#fca5a5', borderWidth: 1, borderRadius: 8, padding: 12, marginBottom: 16}}>
+                        <Text style={{color: '#b91c1c', fontWeight: '700', fontSize: 13}}>⚠️ Local AI Engine Notice:</Text>
+                        <Text style={{color: '#ef4444', fontSize: 12, marginTop: 4}}>{aiError}</Text>
                       </View>
-                  </View>
+                    )}
 
-                  {/* Local AI Execution Button */}
-                  <View style={{width: '100%', marginBottom: 16, alignItems: 'center'}}>
-                    <TouchableOpacity
-                      style={[styles.btn, { backgroundColor: isAiRunning ? '#9333ea' : '#008080', width: '100%', paddingVertical: 12, justifyContent: 'center', alignItems: 'center' }]}
-                      onPress={runLocalAiVerification}
-                      disabled={isAiRunning}
-                    >
-                      {isAiRunning ? (
-                        <View style={{flexDirection: 'row', alignItems: 'center', gap: 8}}>
-                          <ActivityIndicator size="small" color="#fff" />
-                          <Text style={[styles.btnText, {fontWeight: '700'}]}>Running Local OCR & ArcFace Face Match...</Text>
+                    {aiResult && (
+                      <View style={{width: '100%', backgroundColor: '#f0fdf4', borderColor: '#86efac', borderWidth: 1, borderRadius: 8, padding: 12, marginBottom: 16}}>
+                        <Text style={{color: '#166534', fontWeight: '700', fontSize: 14, marginBottom: 8}}>✅ Local AI Verification Completed</Text>
+                        <View style={{flexDirection: width > 768 ? 'row' : 'column', gap: 12}}>
+                          <View style={{flex: 1}}>
+                            <Text style={{fontWeight: '700', fontSize: 12, color: '#334155'}}>📑 Extracted Document Details (OCR):</Text>
+                            <Text style={{fontSize: 12, color: '#475569', marginTop: 2}}>Type: <Text style={{fontWeight: '600', color: '#0f172a'}}>{aiResult.docType}</Text></Text>
+                            <Text style={{fontSize: 12, color: '#475569', marginTop: 2}}>ID #: <Text style={{fontWeight: '700', color: '#008080', fontFamily: 'monospace'}}>{aiResult.ocrFields?.id_number || aiResult.ocrFields?.pan_number || aiResult.ocrFields?.aadhaar_number || aiResult.ocrFields?.dl_number || 'Not Detected'}</Text></Text>
+                            {aiResult.ocrFields?.name && <Text style={{fontSize: 12, color: '#475569', marginTop: 2}}>Name: <Text style={{fontWeight: '600', color: '#0f172a'}}>{aiResult.ocrFields.name}</Text></Text>}
+                            {aiResult.ocrFields?.dob && <Text style={{fontSize: 12, color: '#475569', marginTop: 2}}>DOB: <Text style={{fontWeight: '600', color: '#0f172a'}}>{aiResult.ocrFields.dob}</Text></Text>}
+                            {aiResult.ocrConfidence !== null && aiResult.ocrConfidence !== undefined && <Text style={{fontSize: 12, color: '#475569', marginTop: 2}}>OCR Confidence: <Text style={{fontWeight: '600', color: '#0f172a'}}>{aiResult.ocrConfidence}%</Text></Text>}
+                          </View>
+                          <View style={{flex: 1}}>
+                            <Text style={{fontWeight: '700', fontSize: 12, color: '#334155'}}>👤 Biometric Face Match:</Text>
+                            {aiResult.faceMatchVerified === null ? (
+                              <Text style={{fontSize: 12, color: '#64748b', marginTop: 2}}>
+                                Not Requested (No live selfie in this form)
+                              </Text>
+                            ) : (
+                              <>
+                                <Text style={{fontSize: 12, color: '#475569', marginTop: 2}}>Biometric Status: <Text style={{fontWeight: '700', color: aiResult.faceMatchVerified ? '#16a34a' : '#dc2626'}}>{aiResult.faceMatchVerified ? '✓ MATCH VERIFIED' : '❌ UNMATCHED'}</Text></Text>
+                                <Text style={{fontSize: 12, color: '#475569', marginTop: 2}}>Confidence Score: <Text style={{fontWeight: '700', color: '#0f172a'}}>{aiResult.similarityScore}</Text></Text>
+                                <Text style={{fontSize: 12, color: '#475569', marginTop: 2}}>Liveness Check: <Text style={{fontWeight: '600', color: aiResult.livenessPassed ? '#16a34a' : '#64748b'}}>{aiResult.livenessPassed ? '✓ Passed' : '—'}</Text></Text>
+                              </>
+                            )}
+                          </View>
                         </View>
-                      ) : (
-                        <Text style={[styles.btnText, {fontWeight: '700'}]}>⚡ Run Local AI Verification (OCR & Face Match)</Text>
-                      )}
-                    </TouchableOpacity>
-                  </View>
-
-                  {/* AI Engine Results / Error Display */}
-                  {aiError && (
-                    <View style={{width: '100%', backgroundColor: '#fef2f2', borderColor: '#fca5a5', borderWidth: 1, borderRadius: 8, padding: 12, marginBottom: 16}}>
-                      <Text style={{color: '#b91c1c', fontWeight: '700', fontSize: 13}}>⚠️ Local AI Engine Notice:</Text>
-                      <Text style={{color: '#ef4444', fontSize: 12, marginTop: 4}}>{aiError}</Text>
-                    </View>
-                  )}
-
-                  {aiResult && (
-                    <View style={{width: '100%', backgroundColor: '#f0fdf4', borderColor: '#86efac', borderWidth: 1, borderRadius: 8, padding: 12, marginBottom: 16}}>
-                      <Text style={{color: '#166534', fontWeight: '700', fontSize: 14, marginBottom: 8}}>✅ Local AI Verification Completed</Text>
-                      <View style={{flexDirection: width > 768 ? 'row' : 'column', gap: 12}}>
-                        <View style={{flex: 1}}>
-                          <Text style={{fontWeight: '700', fontSize: 12, color: '#334155'}}>📑 Extracted Document Details (OCR):</Text>
-                          <Text style={{fontSize: 12, color: '#475569', marginTop: 2}}>Type: <Text style={{fontWeight: '600', color: '#0f172a'}}>{aiResult.docType}</Text></Text>
-                          <Text style={{fontSize: 12, color: '#475569', marginTop: 2}}>ID #: <Text style={{fontWeight: '700', color: '#008080', fontFamily: 'monospace'}}>{aiResult.ocrFields.id_number || aiResult.ocrFields.pan_number || aiResult.ocrFields.aadhaar_number || 'Extracted'}</Text></Text>
-                          {aiResult.ocrFields.name && <Text style={{fontSize: 12, color: '#475569', marginTop: 2}}>Name: <Text style={{fontWeight: '600', color: '#0f172a'}}>{aiResult.ocrFields.name}</Text></Text>}
-                          {aiResult.ocrFields.dob && <Text style={{fontSize: 12, color: '#475569', marginTop: 2}}>DOB: <Text style={{fontWeight: '600', color: '#0f172a'}}>{aiResult.ocrFields.dob}</Text></Text>}
-                        </View>
-                        <View style={{flex: 1}}>
-                          <Text style={{fontWeight: '700', fontSize: 12, color: '#334155'}}>👤 ArcFace Biometric Face Match:</Text>
-                          <Text style={{fontSize: 12, color: '#475569', marginTop: 2}}>Biometric Status: <Text style={{fontWeight: '700', color: aiResult.faceMatchVerified ? '#16a34a' : '#dc2626'}}>{aiResult.faceMatchVerified ? '✓ MATCH VERIFIED' : '❌ UNMATCHED'}</Text></Text>
-                          <Text style={{fontSize: 12, color: '#475569', marginTop: 2}}>Confidence Score: <Text style={{fontWeight: '700', color: '#0f172a'}}>{aiResult.similarityScore}</Text></Text>
-                          <Text style={{fontSize: 12, color: '#475569', marginTop: 2}}>Liveness Check: <Text style={{fontWeight: '600', color: '#16a34a'}}>✓ Passed</Text></Text>
-                        </View>
+                        {Array.isArray(aiResult.rawText) && aiResult.rawText.length > 0 && (
+                          <View style={{marginTop: 10, paddingTop: 8, borderTopWidth: 1, borderTopColor: '#bbf7d0'}}>
+                            <Text style={{fontWeight: '700', fontSize: 11, color: '#166534', marginBottom: 4}}>Raw Extracted Text ({aiResult.rawText.length} lines):</Text>
+                            <Text style={{fontSize: 11, color: '#334155', fontFamily: 'monospace'}} numberOfLines={6}>
+                              {aiResult.rawText.join(' | ')}
+                            </Text>
+                          </View>
+                        )}
                       </View>
-                    </View>
-                  )}
+                    )}
+                  </ScrollView>
 
                   {/* Actions: Approve / Reject / Close */}
-                  <View style={{flexDirection: 'row', gap: 16, width: '100%'}}>
+                  <View style={{flexDirection: 'row', gap: 16, width: '100%', paddingTop: 12, borderTopWidth: 1, borderTopColor: '#f1f5f9'}}>
                       <TouchableOpacity style={[styles.btnOutline, {borderColor: COLORS.danger}]} onPress={() => handleReviewAction('REJECT', selectedReview)}>
                           <Text style={[styles.btnOutlineText, {color: COLORS.danger}]}>Reject Applicant</Text>
                       </TouchableOpacity>
